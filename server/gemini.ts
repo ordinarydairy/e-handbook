@@ -285,20 +285,28 @@ function park(model: string, ms: number, reason: ParkReason, write = true) {
   const name = canonical(model)
   const until = Date.now() + ms
   const current = parks.get(name)
-  if (!current || current.until < until || (reason === "daily" && current.reason !== "daily")) {
+  const shorten = current && (reason === "demand" || reason === "brief") && (current.reason === "demand" || current.reason === "brief") && current.until > until
+  if (!current || current.until < until || shorten || (reason === "daily" && current.reason !== "daily")) {
     parks.set(name, { until, reason })
   }
   if (write) saveParks()
 }
 
-function parkMany(models: string[], ms: number, reason: ParkReason) {
-  for (const model of models) park(model, ms, reason, false)
-  saveParks()
-}
-
 function parked(model: string, now: number): Park | undefined {
   const entry = parks.get(canonical(model))
-  return entry && entry.until > now ? entry : undefined
+  if (!entry || entry.until <= now) return undefined
+  if ((entry.reason === "demand" || entry.reason === "brief") && entry.until - now > 30_000) return undefined
+  return entry
+}
+
+function soonestDemandWait(now: number): number {
+  let wait = Infinity
+  for (const model of FREE_MODELS) {
+    const entry = parks.get(canonical(model))
+    if (!entry || entry.until <= now || (entry.reason !== "demand" && entry.reason !== "brief")) continue
+    wait = Math.min(wait, entry.until - now)
+  }
+  return wait
 }
 
 function mentionedModel(message: string): string | null {
@@ -414,6 +422,7 @@ export async function geminiText(system: string, user: string, maxTokens: number
   let last = "BUSY"
   let sawDaily = false
   let sawDemand = false
+  for (let pass = 0; pass < 2; pass++) {
   for (let step = 0; step < FREE_MODELS.length; step++) {
     const name = pick(used)
     if (!name) break
@@ -441,26 +450,34 @@ export async function geminiText(system: string, user: string, maxTokens: number
         continue
       }
       if (isHighDemand(last)) {
-        if (SCARCE_SET.has(name)) parkMany(SCARCE, 15 * 60 * 1000, "demand")
-        else park(name, 90_000, "demand")
-        if (named) park(named, SCARCE_SET.has(named) ? 15 * 60 * 1000 : 90_000, "demand")
+        park(name, 20_000, "demand")
+        if (named) park(named, 20_000, "demand")
         sawDemand = true
         continue
       }
       if (isBriefLimit(last) || /timed out|timeout/i.test(last)) {
-        park(name, 60_000, "brief")
-        if (named) park(named, 60_000, "brief")
-        if (SCARCE_SET.has(name)) parkMany(SCARCE, 90_000, "demand")
+        park(name, 20_000, "brief")
+        if (named) park(named, 20_000, "brief")
         sawDemand = true
         continue
       }
       if (last === "The model returned an empty reply.") {
-        park(name, 90_000, "brief")
+        park(name, 20_000, "brief")
         sawDemand = true
         continue
       }
       throw new Error(last)
     }
+  }
+    if (pass === 0 && sawDemand) {
+      const wait = soonestDemandWait(Date.now())
+      if (wait > 0 && wait <= 25_000) {
+        await new Promise((resolve) => setTimeout(resolve, wait + 300))
+        used.clear()
+        continue
+      }
+    }
+    break
   }
   const now = Date.now()
   if (everyFreeModelDaily(now)) throw new Error("QUOTA")
