@@ -1,4 +1,3 @@
-import type { IncomingMessage, ServerResponse } from "node:http"
 import { textBubbles } from "../src/bubbles"
 import { asMood, clockAfterPass, formatClock, isPhase, slotLabel, type Bond, type PeerBond, type Phase, type PostKind, type ThreadKind } from "../src/types"
 import { geminiJson, isBusyError, isQuotaError, keyStatus, saveApiSettings } from "./gemini"
@@ -52,7 +51,9 @@ type WireState = {
 const KINDS = new Set<PostKind>(["announcement", "rumor", "notice", "observation"])
 const BOND_LABELS = new Set(["Stranger", "Acquaintance", "Friendly", "Close", "Tense", "Suspicious", "Grieving"])
 const REACTION_ICONS = new Set(["heart", "thumbs-up", "thumbs-down", "question", "face-laugh"])
-function send(res: ServerResponse, status: number, body: unknown) {
+type NodeResponse = { statusCode: number; setHeader(name: string, value: string): void; end(body: string): void }
+
+function send(res: NodeResponse, status: number, body: unknown) {
   res.statusCode = status
   res.setHeader("Content-Type", "application/json")
   res.end(JSON.stringify(body))
@@ -1417,96 +1418,77 @@ Keep a claim only when the sources state it already finished. Delete a claim whe
   })
 }
 
-export async function handleApi(
-  req: IncomingMessage,
-  res: ServerResponse,
-  url: string,
-  readBody: () => Promise<string>,
-): Promise<void> {
-  if (req.method === "GET" && url === "/api/health") {
-    send(res, 200, keyStatus())
-    return
-  }
-  if (req.method === "POST" && url === "/api/settings") {
-    let body: unknown
+export async function dispatchApi(method: string, url: string, rawBody: string): Promise<{ status: number; body: unknown }> {
+  const reply = (status: number, body: unknown) => ({ status, body })
+  const readJson = (): { ok: true; value: unknown } | { ok: false } => {
     try {
-      body = JSON.parse(await readBody()) as unknown
+      return { ok: true, value: JSON.parse(rawBody) as unknown }
     } catch {
-      send(res, 400, { error: "The settings could not be read." })
-      return
+      return { ok: false }
     }
-    const record = asRecord(body)
+  }
+  if (method === "GET" && url === "/api/health") return reply(200, keyStatus())
+  if (method === "POST" && url === "/api/settings") {
+    const parsed = readJson()
+    if (!parsed.ok) return reply(400, { error: "The settings could not be read." })
+    const record = asRecord(parsed.value)
     try {
-      send(res, 200, saveApiSettings({
+      return reply(200, saveApiSettings({
         apiKey: typeof record?.apiKey === "string" ? record.apiKey : undefined,
         model: typeof record?.model === "string" ? record.model : undefined,
         clearKey: record?.clearKey === true,
       }))
     } catch (error) {
-      send(res, 400, { error: error instanceof Error ? error.message : "The settings could not be saved." })
+      return reply(400, { error: error instanceof Error ? error.message : "The settings could not be saved." })
     }
-    return
   }
-  if (req.method === "POST" && url === "/api/timeline") {
-    let body: unknown
-    try {
-      body = JSON.parse(await readBody()) as unknown
-    } catch {
-      send(res, 400, { error: "The timeline could not be read." })
-      return
-    }
-    const slots = asRecord(body)?.slots
+  if (method === "POST" && url === "/api/timeline") {
+    const parsed = readJson()
+    if (!parsed.ok) return reply(400, { error: "The timeline could not be read." })
+    const slots = asRecord(parsed.value)?.slots
     try {
       const notes = await summarizeSlots(Array.isArray(slots) ? slots.flatMap((slot) => {
         const row = asRecord(slot)
         return row ? [{ label: clip(row.label, 80), sources: clip(row.sources, 7000) }] : []
       }) : [])
-      send(res, 200, { notes })
+      return reply(200, { notes })
     } catch (error) {
-      send(res, 502, { error: publicError(error) })
+      return reply(502, { error: publicError(error) })
     }
-    return
   }
-  if (req.method === "POST" && url === "/api/scenario") {
+  if (method === "POST" && url === "/api/scenario") {
     try {
-      send(res, 200, await generateScenario())
+      return reply(200, await generateScenario())
     } catch (error) {
-      send(res, 502, { error: publicError(error) })
+      return reply(502, { error: publicError(error) })
     }
-    return
   }
-  if (req.method !== "POST" || (url !== "/api/chat" && url !== "/api/pass" && url !== "/api/outreach" && url !== "/api/action")) {
-    send(res, 404, { error: "No such page." })
-    return
+  if (method !== "POST" || (url !== "/api/chat" && url !== "/api/pass" && url !== "/api/outreach" && url !== "/api/action")) {
+    return reply(404, { error: "No such page." })
   }
-  let body: unknown
-  try {
-    body = JSON.parse(await readBody()) as unknown
-  } catch {
-    send(res, 400, { error: "The handbook sent a bad save." })
-    return
-  }
-  const record = asRecord(body)
+  const parsed = readJson()
+  if (!parsed.ok) return reply(400, { error: "The handbook sent a bad save." })
+  const record = asRecord(parsed.value)
   const state = readState(record?.state)
-  if (!state) {
-    send(res, 400, { error: "The handbook sent a bad save." })
-    return
-  }
+  if (!state) return reply(400, { error: "The handbook sent a bad save." })
   try {
-    if (url === "/api/chat") {
-      send(res, 200, await runChat(state, clip(record?.threadId, 40), clip(record?.text, 1200)))
-      return
-    }
-    if (url === "/api/outreach") {
-      send(res, 200, await runOutreach(state))
-      return
-    }
-    if (url === "/api/action") {
-      send(res, 200, await runAction(state, clip(record?.text, 280)))
-      return
-    }
-    send(res, 200, await runPass(state, record?.force === true))
+    if (url === "/api/chat") return reply(200, await runChat(state, clip(record?.threadId, 40), clip(record?.text, 1200)))
+    if (url === "/api/outreach") return reply(200, await runOutreach(state))
+    if (url === "/api/action") return reply(200, await runAction(state, clip(record?.text, 280)))
+    return reply(200, await runPass(state, record?.force === true))
   } catch (error) {
-    send(res, 502, { error: publicError(error) })
+    return reply(502, { error: publicError(error) })
   }
+}
+
+type NodeRequest = { method?: string }
+
+export async function handleApi(
+  req: NodeRequest,
+  res: NodeResponse,
+  url: string,
+  readBody: () => Promise<string>,
+): Promise<void> {
+  const result = await dispatchApi(req.method || "GET", url, req.method === "GET" ? "" : await readBody())
+  send(res, result.status, result.body)
 }

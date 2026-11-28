@@ -113,7 +113,20 @@ function compact(game: GameState) {
   }
 }
 
+let pages = false
+
+function staticHost(raw: string, status: number): boolean {
+  const text = raw.trim()
+  return text.startsWith("<") || (status === 405 && !text.startsWith("{"))
+}
+
+function localCall<T>(method: string, url: string, body?: unknown): Promise<T> {
+  pages = true
+  return import("./localApi").then((mod) => mod.localApi<T>(method, url, body))
+}
+
 async function postJson<T>(url: string, body: unknown): Promise<T> {
+  if (pages) return localCall("POST", url, body)
   let response: Response
   try {
     response = await fetch(url, {
@@ -125,11 +138,12 @@ async function postJson<T>(url: string, body: unknown): Promise<T> {
     throw new Error("Couldn't reach the dev server.")
   }
   const raw = await response.text()
+  if (staticHost(raw, response.status)) return localCall("POST", url, body)
   let data: { error?: string }
   try {
     data = JSON.parse(raw) as { error?: string }
   } catch {
-    throw new Error(raw.slice(0, 180) || "The line returned something unreadable.")
+    throw new Error("The line returned something unreadable.")
   }
   if (!response.ok || data.error) throw new Error(data.error || "The line didn't answer.")
   return data as T
@@ -145,8 +159,13 @@ export type KeyStatus = {
 const EMPTY_KEY: KeyStatus = { hasKey: false, model: "", source: "none", keyHint: "" }
 
 export function checkKey(): Promise<KeyStatus> {
+  if (pages) return localCall<KeyStatus>("GET", "/api/health")
   return fetch("/api/health")
-    .then((response) => response.json() as Promise<KeyStatus>)
+    .then(async (response) => {
+      const raw = await response.text()
+      if (staticHost(raw, response.status)) return localCall<KeyStatus>("GET", "/api/health")
+      return JSON.parse(raw) as KeyStatus
+    })
     .catch(() => EMPTY_KEY)
 }
 

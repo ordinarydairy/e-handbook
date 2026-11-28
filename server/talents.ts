@@ -1,6 +1,3 @@
-import fs from "node:fs"
-import path from "node:path"
-
 const ROLES = new Set([
   "player", "maker", "designer", "artist", "expert", "specialist", "master", "keeper", "trainer", "writer",
   "operator", "scientist", "engineer", "performer", "fighter", "dancer", "singer", "cook", "chef", "worker",
@@ -12,12 +9,18 @@ const ROLES = new Set([
   "filmmaker", "actor", "actress", "doctor", "nurse", "surgeon",
 ])
 
-const LIST_PATH = path.resolve("server/ultimates.txt")
+let source = ""
+let TALENTS: string[] | null = null
+
+export function setTalentSource(text: string) {
+  source = text
+  TALENTS = null
+}
 
 function loadTalents(): string[] {
   const seen = new Set<string>()
   const talents: string[] = []
-  for (const line of fs.readFileSync(LIST_PATH, "utf8").split(/\n/)) {
+  for (const line of source.split(/\n/)) {
     const name = line.trim().replace(/\s+/g, " ")
     if (name.length < 3 || name.length > 60 || /[?.]/.test(name) || !/[a-z]/i.test(name)) continue
     const key = name.toLowerCase()
@@ -28,7 +31,10 @@ function loadTalents(): string[] {
   return talents
 }
 
-const TALENTS = loadTalents()
+function talentPool(): string[] {
+  if (!TALENTS) TALENTS = loadTalents()
+  return TALENTS
+}
 
 export function formatTalent(name: string): string {
   const clean = name.replace(/^ultimate\s+/i, "").replace(/\s+/g, " ").trim()
@@ -94,7 +100,7 @@ export function tooSimilar(left: string, right: string): boolean {
 }
 
 export function pickTalents(count = 16): string[] {
-  const pool = [...TALENTS]
+  const pool = [...talentPool()]
   for (let index = pool.length - 1; index > 0; index--) {
     const swap = Math.floor(Math.random() * (index + 1))
     const current = pool[index]

@@ -1,8 +1,17 @@
+import fs from "node:fs"
 import type { IncomingMessage, ServerResponse } from "node:http"
 import type { Plugin } from "vite"
 import { defineConfig } from "vite"
 import react from "@vitejs/plugin-react"
+import { bindEnvReader } from "./server/gemini"
+import { bindStore } from "./server/store"
+import { nodeStore, readEnvKey } from "./server/store.node"
+import { setTalentSource } from "./server/talents"
 import { handleApi } from "./server/turn"
+
+bindStore(nodeStore())
+bindEnvReader(readEnvKey)
+setTalentSource(fs.readFileSync(new URL("./server/ultimates.txt", import.meta.url), "utf8"))
 
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {

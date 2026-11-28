@@ -1,19 +1,21 @@
-import fs from "node:fs"
-import os from "node:os"
-import path from "node:path"
+import { readStore, storeVersion, writeStore } from "./store"
 
 const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 const DEFAULT_MODEL = "gemini-4-hydrogen"
 
 let cachedKey: string | null = null
+let readEnvFiles: () => string = () => ""
+
+export function bindEnvReader(reader: () => string) {
+  readEnvFiles = reader
+  cachedKey = null
+}
 
 type StoredSettings = { apiKey: string; model: string }
 
-const SETTINGS_PATH = path.resolve(".data/api.json")
-
 function readStored(): StoredSettings {
   try {
-    const parsed = JSON.parse(fs.readFileSync(SETTINGS_PATH, "utf8")) as { apiKey?: unknown; model?: unknown }
+    const parsed = JSON.parse(readStore("api.json") || "{}") as { apiKey?: unknown; model?: unknown }
     return {
       apiKey: typeof parsed.apiKey === "string" ? normalizeKey(parsed.apiKey) : "",
       model: typeof parsed.model === "string" ? parsed.model.trim().replace(/^models\//, "") : "",
@@ -23,7 +25,12 @@ function readStored(): StoredSettings {
   }
 }
 
-let stored = readStored()
+let stored: StoredSettings | null = null
+
+function current(): StoredSettings {
+  if (!stored) stored = readStored()
+  return stored
+}
 
 export type KeyStatus = {
   hasKey: boolean
@@ -32,23 +39,24 @@ export type KeyStatus = {
   keyHint: string
 }
 
+function envModel(): string {
+  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env
+  return (env?.GEMINI_MODEL || "").replace(/^models\//, "")
+}
+
 function envKey(): string {
   if (cachedKey !== null) return cachedKey
-  const fromEnv = normalizeKey(process.env.GEMINI_API_KEY || "")
-  const files = [
-    path.resolve(".env.local"),
-    path.resolve(".env"),
-    path.join(os.homedir(), "aigram", ".env.local"),
-    path.join(os.homedir(), "aigram", ".env"),
-  ]
-  cachedKey = fromEnv || files.map(readKeyFile).find(Boolean) || ""
+  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env
+  const fromEnv = normalizeKey(env?.GEMINI_API_KEY || "")
+  cachedKey = fromEnv || readEnvFiles()
   return cachedKey
 }
 
 export function keyStatus(): KeyStatus {
-  const fromSettings = Boolean(stored.apiKey)
-  const key = fromSettings ? stored.apiKey : envKey()
-  const model = stored.model || (process.env.GEMINI_MODEL || DEFAULT_MODEL).replace(/^models\//, "")
+  const saved = current()
+  const fromSettings = Boolean(saved.apiKey)
+  const key = fromSettings ? saved.apiKey : envKey()
+  const model = saved.model || envModel() || DEFAULT_MODEL
   return {
     hasKey: Boolean(key),
     model,
@@ -58,15 +66,16 @@ export function keyStatus(): KeyStatus {
 }
 
 export function saveApiSettings(input: { apiKey?: string; model?: string; clearKey?: boolean }): KeyStatus {
-  if (input.clearKey) stored = { ...stored, apiKey: "" }
-  if (typeof input.apiKey === "string" && input.apiKey.trim()) stored = { ...stored, apiKey: normalizeKey(input.apiKey) }
+  if (input.clearKey) stored = { ...current(), apiKey: "" }
+  if (typeof input.apiKey === "string" && input.apiKey.trim()) stored = { ...current(), apiKey: normalizeKey(input.apiKey) }
   if (typeof input.model === "string") {
     const model = input.model.trim().replace(/^models\//, "").slice(0, 80)
     if (model && !/^[\w.-]+$/.test(model)) throw new Error("That model name is not usable.")
-    stored = { ...stored, model }
+    stored = { ...current(), model }
   }
-  fs.mkdirSync(path.dirname(SETTINGS_PATH), { recursive: true })
-  fs.writeFileSync(SETTINGS_PATH, JSON.stringify({ apiKey: stored.apiKey, model: stored.model }), { mode: 0o600 })
+  const saved = current()
+  writeStore("api.json", JSON.stringify({ apiKey: saved.apiKey, model: saved.model }))
+  cachedKey = null
   return keyStatus()
 }
 
@@ -74,18 +83,8 @@ function normalizeKey(key: string): string {
   return key.trim().replace(/^['"]|['"]$/g, "").replace(/^bearer\s+/i, "").trim()
 }
 
-function readKeyFile(file: string): string {
-  try {
-    const text = fs.readFileSync(file, "utf8")
-    const match = text.match(/^GEMINI_API_KEY=(.*)$/m)
-    return match ? normalizeKey(match[1] || "") : ""
-  } catch {
-    return ""
-  }
-}
-
 export function loadGeminiKey(): string {
-  if (stored.apiKey) return stored.apiKey
+  if (current().apiKey) return current().apiKey
   return envKey()
 }
 
@@ -96,8 +95,9 @@ function scrub(message: string, key: string): string {
 
 function errorMessage(raw: string, status: number): string {
   try {
-    const parsed = JSON.parse(raw) as { error?: { message?: unknown }; message?: unknown }
-    const message = parsed.error?.message ?? parsed.message
+    const parsed = JSON.parse(raw) as { error?: { message?: unknown }; message?: unknown } | { error?: { message?: unknown }; message?: unknown }[]
+    const record = Array.isArray(parsed) ? parsed[0] : parsed
+    const message = record?.error?.message ?? record?.message
     if (typeof message === "string" && message.trim()) return message.trim().slice(0, 280)
   } catch {
     // plain text
@@ -208,11 +208,9 @@ const SCARCE = ["gemini-3.6-flash", "gemini-3.8-flash", "gemini-4-hydrogen"]
 const SCARCE_SET = new Set(SCARCE)
 const FREE_MODELS = [...GENEROUS, ...SCARCE]
 
-const LAST_PATH = path.resolve(".data/last-model.json")
-
 function readLast(): string {
   try {
-    const parsed = JSON.parse(fs.readFileSync(LAST_PATH, "utf8")) as { model?: unknown }
+    const parsed = JSON.parse(readStore("last-model.json") || "{}") as { model?: unknown }
     return typeof parsed.model === "string" ? canonical(parsed.model) : ""
   } catch {
     return ""
@@ -223,8 +221,7 @@ function rememberModel(model: string) {
   const name = canonical(model)
   if (!name || RETIRED.has(name)) return
   try {
-    fs.mkdirSync(path.dirname(LAST_PATH), { recursive: true })
-    fs.writeFileSync(LAST_PATH, JSON.stringify({ model: name }), { mode: 0o600 })
+    writeStore("last-model.json", JSON.stringify({ model: name }))
   } catch {
     // the next call still uses the in-memory success
   }
@@ -233,12 +230,11 @@ function rememberModel(model: string) {
 type ParkReason = "daily" | "demand" | "missing" | "brief"
 type Park = { until: number; reason: ParkReason }
 
-const COOLDOWN_PATH = path.resolve(".data/model-cooldowns.json")
 const parks = new Map<string, Park>()
 
 function loadParks() {
   try {
-    const parsed = JSON.parse(fs.readFileSync(COOLDOWN_PATH, "utf8")) as Record<string, { until?: unknown; reason?: unknown }>
+    const parsed = JSON.parse(readStore("model-cooldowns.json") || "{}") as Record<string, { until?: unknown; reason?: unknown }>
     const now = Date.now()
     for (const [model, entry] of Object.entries(parsed)) {
       if (!/^[\w.-]+$/.test(model) || !entry || typeof entry.until !== "number" || entry.until <= now) continue
@@ -260,8 +256,7 @@ function saveParks() {
     if (park.until > now) data[model] = park
   }
   try {
-    fs.mkdirSync(path.dirname(COOLDOWN_PATH), { recursive: true })
-    fs.writeFileSync(COOLDOWN_PATH, JSON.stringify(data), { mode: 0o600 })
+    writeStore("model-cooldowns.json", JSON.stringify(data))
   } catch {
     // this process still honors the in-memory parks
   }
@@ -270,12 +265,7 @@ function saveParks() {
 let loadedMtime = -1
 
 function refreshParks() {
-  let mtime = 0
-  try {
-    mtime = fs.statSync(COOLDOWN_PATH).mtimeMs
-  } catch {
-    mtime = 0
-  }
+  const mtime = storeVersion("model-cooldowns.json")
   if (mtime === loadedMtime) return
   parks.clear()
   loadParks()
@@ -362,7 +352,8 @@ async function once(model: string, key: string, system: string, user: string, ma
       const aborted = error instanceof Error && error.name === "TimeoutError"
       const cause = error instanceof Error && error.cause && typeof error.cause === "object" && "code" in error.cause ? String(error.cause.code) : ""
       if (cause) console.error(`gemini reach ${model}: ${cause}`)
-      throw new Error(aborted ? "The model timed out." : "The dev server could not reach Gemini.")
+      const where = typeof window === "undefined" ? "The dev server could not reach Gemini." : "The browser could not reach Gemini."
+      throw new Error(aborted ? "The model timed out." : where)
     }
     return response
   }
@@ -382,7 +373,7 @@ async function once(model: string, key: string, system: string, user: string, ma
 }
 
 function preferredModel(): string {
-  return canonical(stored.model || process.env.GEMINI_MODEL || DEFAULT_MODEL)
+  return canonical(current().model || envModel() || DEFAULT_MODEL)
 }
 
 function readyName(model: string, used: Set<string>, now: number): string {
@@ -469,7 +460,7 @@ export async function geminiText(system: string, user: string, maxTokens: number
         sawDemand = true
         continue
       }
-      if (last === "The model returned an empty reply." || last === "The dev server could not reach Gemini.") {
+      if (last === "The model returned an empty reply." || last === "The dev server could not reach Gemini." || last === "The browser could not reach Gemini.") {
         park(name, 20_000, "brief")
         sawDemand = true
         continue
