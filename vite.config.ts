@@ -43,7 +43,8 @@ function apiPlugin(): Plugin {
   }
 }
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
+  base: command === "build" ? "/e-handbook/" : "/",
   plugins: [react(), apiPlugin()],
   server: { port: 5174, strictPort: true },
-})
+}))
