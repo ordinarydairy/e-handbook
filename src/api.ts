@@ -19,11 +19,15 @@ export type ChatResponse = {
   reactions?: WireReaction[]
   bonds?: Bond[]
   peers?: PeerBond[]
+  unavailable?: string[]
+  hiding?: string[]
   note?: string
   clueIds?: string[]
   finders?: string[]
   advance?: PassResponse
   scenario?: Scenario
+  locations?: Record<string, string>
+  called?: Record<string, string>
 }
 
 export type PassResponse = {
@@ -37,7 +41,7 @@ export type PassResponse = {
   peers?: PeerBond[]
   reactions?: WireReaction[]
   casebook: string
-  posts: { authorId: string; timeLabel: string; body: string; kind: PostKind }[]
+  posts: { authorId: string; timeLabel: string; body: string; kind: PostKind; comments?: { authorId: string; text: string }[] }[]
   messages: WireMessage[]
   newThreads: WireThread[]
   note?: string
@@ -47,6 +51,9 @@ export type PassResponse = {
   scenario?: Scenario
   locations?: Record<string, string>
   seenBody?: string
+  bodyAnnouncement?: boolean
+  unavailable?: string[]
+  hiding?: string[]
 }
 
 export type TimelineNote = { label: string; text: string }
@@ -68,6 +75,8 @@ function compact(game: GameState) {
     deaths: game.deaths,
     foundClues: game.foundClues || [],
     bodyFinders: game.bodyFinders || [],
+    unavailable: game.unavailable || [],
+    hiding: game.hiding || [],
     locations: game.locations || {},
     scenario: game.scenario || null,
     posts: game.posts.slice(-8).map((post) => ({
@@ -83,6 +92,10 @@ function compact(game: GameState) {
         const name = personById(PLAYER_ID)?.name.split(" ")[0] || "Suzu"
         return entry.outcome ? `${name} did this: ${entry.text} What happened: ${entry.outcome}` : entry.text
       }),
+    spoken: [
+      ...game.posts.slice(-20).map((post) => ({ speakerId: post.authorId, text: post.body.slice(0, 240) })),
+      ...game.threads.flatMap((thread) => thread.messages.filter((message) => message.speakerId !== "marker").slice(-40).map((message) => ({ speakerId: message.speakerId, text: message.text.slice(0, 240) }))),
+    ].slice(-80),
     threads: game.threads.map((thread) => ({
       id: thread.id,
       kind: thread.kind,
@@ -145,8 +158,8 @@ export function sendChat(game: GameState, threadId: string, text: string): Promi
   return postJson("/api/chat", { state: compact(game), threadId, text })
 }
 
-export function passTime(game: GameState): Promise<PassResponse> {
-  return postJson("/api/pass", { state: compact(game) })
+export function passTime(game: GameState, force = false): Promise<PassResponse> {
+  return postJson("/api/pass", { state: compact(game), ...(force ? { force: true } : {}) })
 }
 
 export type OutreachResponse = {
@@ -160,7 +173,7 @@ export function outreach(game: GameState): Promise<OutreachResponse> {
   return postJson("/api/outreach", { state: compact(game) })
 }
 
-export type ActionResponse = { outcome: string; place: string; clueId?: string; mood?: string; finders?: string[]; advance?: PassResponse; scenario?: Scenario }
+export type ActionResponse = { outcome: string; place: string; clueId?: string; mood?: string; finders?: string[]; advance?: PassResponse; scenario?: Scenario; unavailable?: string[]; hiding?: string[]; seenBody?: string; locations?: Record<string, string>; called?: Record<string, string> }
 
 export function requestScenario(): Promise<import("./scenario").Scenario> {
   return postJson("/api/scenario", {})

@@ -1,10 +1,42 @@
 export const ROOMS = ["Main hall", "Dining hall", "Gymnasium", "Pool", "Library", "Infirmary", "Dorms", "Courtyard", "Classroom", "Kitchen", "Laundry", "Music room", "Art room", "Dojo", "Garden"]
 
+const SAME_PLACE: { name: string; forms: string[] }[] = [
+  { name: "Dining hall", forms: ["dininghall", "diningroom", "cafeteria", "canteen", "messhall"] },
+  { name: "Dorms", forms: ["dorm", "dorms", "dormitory", "dormitories"] },
+  { name: "Gymnasium", forms: ["gym", "gymnasium"] },
+  { name: "Pool", forms: ["pool", "swimmingpool"] },
+  { name: "Library", forms: ["library", "stacks"] },
+  { name: "Main hall", forms: ["mainhall", "entrancehall", "foyer"] },
+  { name: "Classroom", forms: ["classroom", "classrooms"] },
+  { name: "Infirmary", forms: ["infirmary", "clinic"] },
+  { name: "Courtyard", forms: ["courtyard", "quad"] },
+  { name: "Laundry", forms: ["laundry", "laundryroom"] },
+  { name: "Kitchen", forms: ["kitchen", "kitchens"] },
+  { name: "Music room", forms: ["musicroom"] },
+  { name: "Art room", forms: ["artroom", "artstudio"] },
+  { name: "Garden", forms: ["garden", "gardens"] },
+  { name: "Greenhouse", forms: ["greenhouse"] },
+  { name: "Dojo", forms: ["dojo"] },
+  { name: "Trial room", forms: ["trialroom"] },
+]
+
+function placeLetters(value: string): string {
+  return value.toLowerCase().replace(/^(?:the|a|an)\s+/, "").replace(/[^a-z]/g, "")
+}
+
+export function samePlaceName(value: string): string {
+  const key = placeLetters(value)
+  if (key.length < 3) return ""
+  return SAME_PLACE.find((group) => group.forms.includes(key))?.name || ""
+}
+
 export function samePlace(a: string, b: string): boolean {
-  const norm = (value: string) => value.toLowerCase().replace(/[^a-z]/g, "")
-  const left = norm(a)
-  const right = norm(b)
+  const left = placeLetters(a)
+  const right = placeLetters(b)
   if (left.length < 3 || right.length < 3) return false
+  const groupA = samePlaceName(a)
+  const groupB = samePlaceName(b)
+  if (groupA || groupB) return groupA === groupB
   return left === right || left.includes(right) || right.includes(left)
 }
 
@@ -14,9 +46,9 @@ const ALIASES: [RegExp, string][] = [
   [/^gym\s*loft$/i, "Gym loft"],
   [/^gym(?:nasium)?$/i, "Gymnasium"],
   [/^kitchen$/i, "Kitchen"],
-  [/^dining(?:\s*hall)?$/i, "Dining hall"],
+  [/^dining(?:\s*hall)?$|^cafeteria$|^canteen$|^mess(?:\s*hall)?$/i, "Dining hall"],
   [/^dorm\s*hallway$/i, "Dorm hallway"],
-  [/^dorms?$/i, "Dorms"],
+  [/^dorm(?:itory|itories|s)?$/i, "Dorms"],
   [/^library$|^stacks$/i, "Library"],
   [/^trial(?:\s*room)?$/i, "Trial room"],
   [/^infirmary$/i, "Infirmary"],
@@ -43,15 +75,52 @@ function titled(raw: string): string {
     .slice(0, 40)
 }
 
-function canonicalize(raw: string): string {
+function embeddedPlace(text: string): string {
+  if (text.split(" ").length > 6) return ""
+  if (/\bdorm\s+hallways?\b/i.test(text)) return "Dorm hallway"
+  if (/\bgym\s+lofts?\b/i.test(text)) return "Gym loft"
+  if (/\bgym\s+storages?\b/i.test(text)) return "Gym storage"
+  if (/\btrial\s+rooms?\b/i.test(text)) return "Trial room"
+  if (/\bart\s+(?:rooms?|studios?)\b/i.test(text)) return "Art room"
+  if (/\bmusic\s+rooms?\b/i.test(text)) return "Music room"
+  if (/\b(?:dining\s+halls?|dining\s+rooms?|cafeterias?|canteens?|mess\s+halls?)\b/i.test(text)) return "Dining hall"
+  if (/\bswimming\s+pools?\b|\bpools?\b/i.test(text)) return "Pool"
+  if (/\bdormitor(?:y|ies)\b|\bdorms?\b/i.test(text)) return "Dorms"
+  if (/\bgymnasiums?\b|\bgyms?\b/i.test(text)) return "Gymnasium"
+  if (/\blibrary\b|\bstacks\b/i.test(text)) return "Library"
+  if (/\binfirmar(?:y|ies)\b|\bclinics?\b/i.test(text)) return "Infirmary"
+  if (/\bclassrooms?\b/i.test(text)) return "Classroom"
+  if (/\bkitchens?\b/i.test(text)) return "Kitchen"
+  if (/\blaundry(?:\s+rooms?)?\b/i.test(text)) return "Laundry"
+  if (/\bcourtyards?\b|\bquads?\b/i.test(text)) return "Courtyard"
+  if (/\bgreenhouses?\b/i.test(text)) return "Greenhouse"
+  if (/\bgardens?\b/i.test(text)) return "Garden"
+  if (/\bdojos?\b/i.test(text)) return "Dojo"
+  if (/\bmain\s+halls?\b|\bentrance\s+halls?\b|\bfoyers?\b/i.test(text)) return "Main hall"
+  return ""
+}
+
+export function aliasPlace(raw: string): string {
   const text = label(raw)
-  if (!text || text.length > 40 || text.split(" ").length > 6) return ""
+  if (!text || text.length > 40) return ""
+  const grouped = samePlaceName(text)
+  if (grouped) return grouped
   for (const [pattern, place] of ALIASES) {
     if (pattern.test(text)) return place
   }
-  if (/\b(?:stay|stayed|stays|remain|remained|walked|went|entered|left|she|he|they|was|were|her|his|their)\b/i.test(text)) return ""
+  const embedded = embeddedPlace(text)
+  if (embedded) return embedded
   const known = ROOMS.find((room) => samePlace(room, text) && Math.abs(room.length - text.length) <= 4)
-  return known || titled(text)
+  return known || ""
+}
+
+function canonicalize(raw: string): string {
+  const text = label(raw)
+  if (!text || text.length > 40 || text.split(" ").length > 6) return ""
+  const known = aliasPlace(text)
+  if (known) return known
+  if (/\b(?:stay|stayed|stays|remain|remained|walked|went|entered|left|she|he|they|was|were|her|his|their)\b/i.test(text)) return ""
+  return titled(text)
 }
 
 function destination(text: string): string {

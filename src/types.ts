@@ -3,6 +3,8 @@ import type { Scenario } from "./scenario"
 export const PHASES = [
   "morning",
   "free",
+  "afternoon",
+  "evening",
   "night",
   "motive",
   "discovery",
@@ -124,7 +126,7 @@ export type HeldPass = {
   bonds: Bond[]
   peers?: PeerBond[]
   casebook: string
-  posts: { authorId: string; timeLabel: string; body: string; kind: PostKind }[]
+  posts: { authorId: string; timeLabel: string; body: string; kind: PostKind; comments?: { authorId: string; text: string }[] }[]
   messages: { threadId: string; speakerId: string; text: string }[]
   newThreads: { id: string; kind: "dm" | "side"; title: string; memberIds: string[]; messages: { speakerId: string; text: string }[] }[]
   reactions?: { messageId: string; icon: string; from: string }[]
@@ -182,7 +184,12 @@ export type GameState = {
   actionForPass: number
   foundClues: string[]
   bodyFinders?: string[]
+  unavailable?: string[]
+  hiding?: string[]
+  bodyRoom?: string
+  bodyChapter?: number
   locations?: Record<string, string>
+  called?: Record<string, string>
   gameOver?: string | null
   heldPass?: HeldPass | null
   scenario?: Scenario | null
@@ -201,6 +208,10 @@ export function phaseTitle(phase: Phase): string {
       return "Morning"
     case "free":
       return "Free Time"
+    case "afternoon":
+      return "Afternoon"
+    case "evening":
+      return "Evening"
     case "night":
       return "Night Time"
     case "motive":
@@ -227,6 +238,8 @@ export function shortSlot(label: string): string {
 const PHASE_CLOCK: Record<Phase, number> = {
   morning: 7 * 60 + 10,
   free: 10 * 60,
+  afternoon: 13 * 60 + 30,
+  evening: 18 * 60,
   motive: 15 * 60 + 30,
   night: 22 * 60,
   discovery: 7 * 60 + 40,
@@ -269,6 +282,10 @@ export function moodFor(phase: Phase): string {
       return "Groggy"
     case "free":
       return "Restless"
+    case "afternoon":
+      return "Curious"
+    case "evening":
+      return "Easy"
     case "night":
       return "Uneasy"
     case "motive":
@@ -310,6 +327,10 @@ export function placeFor(phase: Phase): { place: string; status: string } {
       return { place: "Gymnasium", status }
     case "free":
       return { place: "Main hall", status }
+    case "afternoon":
+      return { place: "Main hall", status }
+    case "evening":
+      return { place: "Dining hall", status }
     case "night":
       return { place: "Dorm hallway", status }
     case "motive":

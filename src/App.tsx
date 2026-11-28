@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import { textBubbles } from "./bubbles"
 import { checkKey, outreach, passTime, requestScenario, resolveAction, saveApiSettings, sendChat, summarizeTimeline, type ChatResponse, type KeyStatus, type PassResponse, type WireMessage, type WireReaction, type WireThread } from "./api"
+import { AcademyMap } from "./AcademyMap"
 import { Avatar, Icon } from "./Avatar"
 import { currentClues, installClues } from "./clues"
-import { bondFor, installCast, livingPeople, personById, PLAYER_ID, PLAYER_NOTE, roster } from "./people"
+import { bondFor, installCast, personById, PLAYER_ID, PLAYER_NOTE, roster } from "./people"
 import { introScript, openingFeed, seedState } from "./seed"
 import { nextPlace } from "./places"
 import { revealFor, scenarioClues, scenarioPeople, scenarioState } from "./scenario"
@@ -249,7 +250,12 @@ function loadGame(): GameState {
       actionForPass: typeof parsed.actionForPass === "number" ? parsed.actionForPass : 0,
       foundClues: Array.isArray(parsed.foundClues) ? parsed.foundClues.filter((id) => typeof id === "string") : [],
       bodyFinders: Array.isArray(parsed.bodyFinders) ? parsed.bodyFinders.filter((id) => typeof id === "string") : [],
+      unavailable: Array.isArray(parsed.unavailable) ? parsed.unavailable.filter((id) => typeof id === "string") : [],
+      hiding: Array.isArray(parsed.hiding) ? parsed.hiding.filter((id) => typeof id === "string") : [],
+      bodyRoom: typeof parsed.bodyRoom === "string" ? parsed.bodyRoom : "",
+      bodyChapter: typeof parsed.bodyChapter === "number" ? parsed.bodyChapter : 0,
       locations: parsed.locations && typeof parsed.locations === "object" ? Object.fromEntries(Object.entries(parsed.locations).filter((entry): entry is [string, string] => typeof entry[0] === "string" && typeof entry[1] === "string")) : {},
+      called: parsed.called && typeof parsed.called === "object" ? Object.fromEntries(Object.entries(parsed.called).filter((entry): entry is [string, string] => typeof entry[0] === "string" && typeof entry[1] === "string")) : {},
       gameOver: typeof parsed.gameOver === "string" ? parsed.gameOver : null,
       timelineNotes: Array.isArray(parsed.timelineNotes)
         ? parsed.timelineNotes.flatMap((note) => (note && note.rev === TIMELINE_REV && typeof note.label === "string" && typeof note.text === "string" && note.text.trim() ? [{ label: note.label, text: note.text.replace(/[“”"]/g, "").trim(), rev: TIMELINE_REV }] : []))
@@ -267,7 +273,7 @@ function loadGame(): GameState {
         }
       }),
     }
-    return {
+    return ensureTrialChat({
       ...withFeed,
       threads: withFeed.threads.map((thread) => ({
         ...thread,
@@ -285,7 +291,7 @@ function loadGame(): GameState {
           }))
         }),
       })),
-    }
+    })
   } catch {
     return seedState()
   }
@@ -298,6 +304,39 @@ function persist(game: GameState) {
     threads: game.threads.map((thread) => ({ ...thread, messages: thread.messages.slice(-100) })),
   }
   localStorage.setItem(STORAGE_KEY, JSON.stringify(slim))
+}
+
+function trialOpening(line: string | undefined): string {
+  const text = line?.trim() || ""
+  if (/trial|vote|bolt|notes|locked/i.test(text)) return text
+  return "The bolts are in. Use the notes you already took. The vote stays shut."
+}
+
+function ensureTrialChat(game: GameState): GameState {
+  if (game.phase !== "trial" || game.gameOver) return game
+  const text = trialOpening(game.scenario?.trialLine)
+  const existing = game.threads.find((thread) => thread.id === "trial-chat")
+  if (existing) {
+    const only = existing.messages.length === 1 && existing.messages[0]?.speakerId === "monokuma"
+    if (!only || existing.messages[0].text === text || /trial|vote|bolt|notes|locked/i.test(existing.messages[0].text)) return game
+    return {
+      ...game,
+      threads: game.threads.map((thread) =>
+        thread.id === "trial-chat" ? { ...thread, messages: [{ ...thread.messages[0], text }] } : thread,
+      ),
+    }
+  }
+  const memberIds = roster()
+    .map((person) => person.id)
+    .filter((id) => id === PLAYER_ID || !game.deaths.includes(id))
+  const thread: Thread = {
+    id: "trial-chat",
+    kind: "side",
+    title: "Trial chat",
+    memberIds,
+    messages: [{ id: nid(), speakerId: "monokuma", text, atLabel: stamp(game), minute: game.minute }],
+  }
+  return { ...game, activeThreadId: "trial-chat", threads: [...game.threads, thread] }
 }
 
 function shellThreads(threads: Thread[], incoming: WireThread[]): Thread[] {
@@ -354,10 +393,23 @@ function appendLine(threads: Thread[], threadId: string, message: Message): Thre
   )
 }
 
+function presence(game: GameState, id: string): "dead" | "away" | "here" {
+  const known = game.phase === "discovery" || game.phase === "investigation" || game.phase === "trial" || game.phase === "execution"
+  if (game.deaths.includes(id) && known) return "dead"
+  if (game.deaths.includes(id) || (game.unavailable || []).includes(id)) return "away"
+  return "here"
+}
+
 function activityRank(thread: Thread): number {
   const message = [...thread.messages].reverse().find((item) => item.speakerId !== "marker")
   if (!message) return 0
   return slotRank(message.atLabel) * 10000 + (messageMinute(message) ?? 0)
+}
+
+function markedBody(game: GameState, chapter: number, seenBody?: string, announced?: boolean): Pick<GameState, "bodyRoom" | "bodyChapter"> {
+  const room = (seenBody || (announced ? game.scenario?.bodyPlace : "") || "").trim()
+  if (!room) return { bodyRoom: game.bodyRoom, bodyChapter: game.bodyChapter }
+  return { bodyRoom: room, bodyChapter: chapter }
 }
 
 function withScenario(game: GameState, scenario?: GameState["scenario"]): GameState {
@@ -379,6 +431,10 @@ function applyChat(game: GameState, result: ChatResponse): GameState {
     foundClues,
     casebook,
     bodyFinders: result.finders?.length ? [...new Set([...(game.bodyFinders || []), ...result.finders])] : game.bodyFinders,
+    unavailable: Array.isArray(result.unavailable) ? result.unavailable : game.unavailable,
+    hiding: Array.isArray(result.hiding) ? result.hiding : game.hiding,
+    locations: result.locations ? { ...(game.locations || {}), ...result.locations } : game.locations,
+    called: result.called ? { ...(game.called || {}), ...result.called } : game.called,
     actionForPass: done ? game.pass : game.actionForPass,
   }, result.scenario)
 }
@@ -386,7 +442,7 @@ function applyChat(game: GameState, result: ChatResponse): GameState {
 function applyPass(game: GameState, result: PassResponse): GameState {
   const bonds: Bond[] = result.bonds?.length ? result.bonds : game.bonds
   const threads = applyReactions(shellThreads(game.threads, result.newThreads), result.reactions)
-  return withScenario({
+  const next = withScenario({
     ...game,
     chapter: result.chapter,
     day: result.day,
@@ -398,7 +454,11 @@ function applyPass(game: GameState, result: PassResponse): GameState {
     casebook: result.casebook,
     deaths: result.deaths,
     bodyFinders: result.finders?.length ? [...new Set([...(game.bodyFinders || []), ...result.finders])] : game.bodyFinders,
+    unavailable: Array.isArray(result.unavailable) ? result.unavailable : game.unavailable,
+    hiding: Array.isArray(result.hiding) ? result.hiding : game.hiding,
+    ...markedBody(game, result.chapter, result.seenBody, result.bodyAnnouncement),
     locations: result.locations && Object.keys(result.locations).length ? { ...result.locations, [PLAYER_ID]: game.place } : game.locations,
+    called: result.locations && Object.keys(result.locations).length ? {} : game.called,
     notebook: result.seenBody
       ? [...(game.notebook || []), { id: nid(), kind: "event" as const, text: `I found a body in ${result.seenBody}.`, atLabel: stamp(game), minute: game.minute, chapter: game.chapter, day: game.day }]
       : game.notebook,
@@ -411,11 +471,17 @@ function applyPass(game: GameState, result: PassResponse): GameState {
         body: post.body,
         kind: post.kind,
         likes: [],
-        comments: [],
+        comments: (post.comments || []).map((comment) => ({
+          id: nid(),
+          authorId: comment.authorId,
+          text: comment.text,
+          atLabel: post.timeLabel,
+        })),
       })),
     ],
     threads,
   }, result.scenario)
+  return next.phase === "trial" ? ensureTrialChat(next) : next
 }
 
 function useWide(): boolean {
@@ -567,6 +633,7 @@ export function App() {
   const [error, setError] = useState<string | null>(null)
   const [failed, setFailed] = useState<FailedRequest | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [bearToast, setBearToast] = useState<{ body: string } | null>(null)
   const [keyInfo, setKeyInfo] = useState<KeyStatus | null>(null)
   const [apiKeyDraft, setApiKeyDraft] = useState("")
   const [modelDraft, setModelDraft] = useState("")
@@ -586,6 +653,8 @@ export function App() {
   const [forwarding, setForwarding] = useState<SavedItem | null>(null)
   const [actionDraft, setActionDraft] = useState("")
   const [ceremony, setCeremony] = useState<"start" | "verdict" | null>(null)
+  const [bodyOpen, setBodyOpen] = useState(false)
+  const [shortOpen, setShortOpen] = useState(false)
   const [timelineBusy, setTimelineBusy] = useState(false)
   const [confessionDone, setConfessionDone] = useState(false)
   const wide = useWide()
@@ -604,6 +673,18 @@ export function App() {
     drain()
   }
 
+  function watchIncoming(lines: QueuedLine[], prefer?: string) {
+    const counts = new Map<string, number>()
+    for (const line of lines) {
+      if (line.message.speakerId === "marker") continue
+      counts.set(line.threadId, (counts.get(line.threadId) || 0) + 1)
+    }
+    const threadId = prefer || [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0]
+    if (threadId) setGame((current) => ({ ...current, activeThreadId: threadId }))
+    setTab("chats")
+    setPane("thread")
+  }
+
   function drain() {
     if (pumping.current) return
     const next = queueRef.current.shift()
@@ -617,11 +698,28 @@ export function App() {
       setGame((current) => ({ ...current, threads: appendLine(current.threads, next.threadId, next.message) }))
       setTyping(null)
       pumping.current = false
-      window.setTimeout(drain, next.message.speakerId === "marker" ? 40 : 240)
-    }, next.message.speakerId === "marker" ? 160 : 700)
+      window.setTimeout(drain, next.message.speakerId === "marker" ? 40 : 420)
+    }, next.message.speakerId === "marker" ? 160 : 1100)
   }
 
   useEffect(() => persist(game), [game])
+
+  useEffect(() => {
+    if (game.phase !== "trial" || game.gameOver) return
+    const next = ensureTrialChat(game)
+    if (next === game) return
+    setGame(next)
+    if (!game.threads.some((thread) => thread.id === "trial-chat")) {
+      setTab("chats")
+      setPane("thread")
+    }
+  }, [game.phase, game.gameOver, game.threads])
+
+  useEffect(() => {
+    if (!bearToast) return
+    const timer = window.setTimeout(() => setBearToast(null), 8000)
+    return () => window.clearTimeout(timer)
+  }, [bearToast])
 
   useEffect(() => {
     const missing = pastLabels(game).filter((label) => !(game.timelineNotes || []).some((note) => note.label === label && note.text && note.rev === TIMELINE_REV))
@@ -669,6 +767,24 @@ export function App() {
     }, 20000)
     return () => window.clearInterval(handle)
   }, [])
+  useEffect(() => {
+    const current = gameRef.current
+    const intro = current.scenario?.intro || []
+    const main = current.threads.find((item) => item.id === "main")
+    if (!intro.length || !main || queueRef.current.length || pumping.current) return
+    const all = intro.flatMap((item) => textBubbles(item.text).map((text) => ({ speakerId: item.speakerId, text })))
+    const have = main.messages.filter((message) => message.speakerId !== "marker")
+    if (have.length >= all.length) return
+    const prefix = have.every((message, index) => message.text === all[index]?.text && message.speakerId === all[index]?.speakerId)
+    if (!prefix) return
+    const at = "Ch 1 · Day 1 · Morning"
+    enqueue(
+      all.slice(have.length).map((item) => ({
+        threadId: "main",
+        message: { id: nid(), speakerId: item.speakerId, text: item.text, atLabel: at, minute: 7 * 60 + 10 },
+      })),
+    )
+  }, [game.scenario, game.threads])
   useEffect(() => {
     const handle = window.setTimeout(() => {
       if (gameRef.current.playedIntro) return
@@ -719,7 +835,7 @@ export function App() {
   const reveal = useMemo(() => (verdict && game.chapter === 1 ? revealFor(game.scenario, verdict.id) : null), [verdict?.id, game.chapter, game.scenario])
   const foundClues = game.foundClues || []
   const clueGap = game.phase === "investigation" ? Math.max(0, currentClues().length - foundClues.length) : 0
-  const investigating = game.phase === "investigation" && clueGap > 0
+  const investigating = game.phase === "investigation" && !game.gameOver
   useEffect(() => {
     const voteClosed = game.threads.some((item) => item.messages.some((message) => message.poll?.closed))
     if (game.phase === "trial" && game.heldPass && voteClosed) setCeremony("verdict")
@@ -732,16 +848,14 @@ export function App() {
     }
   }, [trialTheme])
 
-  const living = livingPeople(game.deaths).length
+  const living = roster().filter((person) => presence(game, person.id) !== "dead").length
   const lost = roster().length - living
   const chatOther = thread.memberIds.map((id) => personById(id)).find((person) => person && person.id !== PLAYER_ID)
   const otherIcon = chatOther?.icon || "user"
   const otherColor = chatOther?.color || "#5d7f9a"
   const archivedChat = thread.archived === true
-  const silenced =
-    archivedChat ||
-    (thread.kind === "dm" && thread.memberIds.some((id) => id !== PLAYER_ID && game.deaths.includes(id))) ||
-    (thread.kind !== "main" && thread.memberIds.every((id) => id === PLAYER_ID || game.deaths.includes(id)))
+  const others = thread.memberIds.filter((id) => id !== PLAYER_ID)
+  const silenced = archivedChat || (thread.kind !== "main" && others.length > 0 && others.every((id) => presence(game, id) !== "here"))
   const contacts = roster().filter((person) => person.id !== PLAYER_ID).filter((person) => {
     const hay = `${person.name} ${person.title}`.toLowerCase()
     return hay.includes(query.trim().toLowerCase())
@@ -771,6 +885,7 @@ export function App() {
     setForwarding(null)
     setMenuFor(null)
     setCeremony(null)
+    setBodyOpen(false)
     setResetOpen(false)
     setTab("home")
     setPane("list")
@@ -793,7 +908,15 @@ export function App() {
       installCast(scenarioPeople(scenario), scenario.playerId)
       installClues(scenarioClues(scenario))
       clearRun()
+      const opening = scenario.intro.flatMap((item) =>
+        textBubbles(item.text).map((part) => ({
+          threadId: "main",
+          message: { id: nid(), speakerId: item.speakerId, text: part, atLabel: "Ch 1 · Day 1 · Morning", minute: 7 * 60 + 10 },
+        })),
+      )
       setGame(scenarioState(scenario))
+      watchIncoming(opening, "main")
+      enqueue(opening)
     } catch (scenarioError) {
       setError(scenarioError instanceof Error ? scenarioError.message : "Gemini could not write a new class.")
       setResetOpen(false)
@@ -847,6 +970,11 @@ export function App() {
     return { authorId: item.authorId, title: item.title, text: item.text, kind: item.kind }
   }
 
+  function popBear(posts: { authorId: string; kind: string; body: string }[]) {
+    const post = posts.find((item) => item.authorId === "monokuma" && item.kind === "announcement")
+    if (post) setBearToast({ body: post.body })
+  }
+
   function revealBody(advance: PassResponse) {
     const at = slotLabel(advance.chapter, advance.day, advance.phase)
     const here = placeFor(advance.phase)
@@ -857,11 +985,14 @@ export function App() {
       place: current.scenario && advance.phase !== "trial" && advance.phase !== "execution" ? current.place : here.place,
       status: here.status,
     }, at, advance.timeline))
-    enqueue([
+    const lines = [
       { threadId: "main", message: { id: nid(), speakerId: "marker", text: `${at} · ${formatClock(minute)}`, atLabel: at, minute } },
       ...burstWire(at, advance.messages, advance.newThreads, minute),
-    ])
-    setTab("home")
+    ]
+    enqueue(lines)
+    watchIncoming(lines, "main")
+    popBear(advance.posts)
+    setBodyOpen(true)
   }
 
   async function deliver(text: string, quote: ReplyRef | null, saved: SavedItem | null) {
@@ -959,10 +1090,11 @@ export function App() {
     void resend(failed)
   }
 
-  async function onPass() {
+  async function onPass(force?: boolean) {
     if (busy || gameRef.current.gameOver) return
-    if (gameRef.current.phase === "investigation" && (gameRef.current.foundClues || []).length < currentClues().length) {
-      setError("You are not ready to move on.")
+    const skipGate = force === true
+    if (!skipGate && gameRef.current.phase === "investigation" && (gameRef.current.foundClues || []).length < currentClues().length) {
+      setShortOpen(true)
       return
     }
     setBusy("pass")
@@ -970,7 +1102,7 @@ export function App() {
     setFailed(null)
     setNotice(null)
     try {
-      const result = await passTime(gameRef.current)
+      const result = await passTime(gameRef.current, skipGate)
       if (result.note && /crowded|free Gemini limit/i.test(result.note)) {
         throw new Error(result.note)
       }
@@ -1023,21 +1155,27 @@ export function App() {
         activeThreadId: startingTrial ? "trial-chat" : current.activeThreadId,
         heldPass: null,
       }, at, result.timeline))
-      enqueue([
+      const lines = [
         { threadId: "main", message: { id: nid(), speakerId: "marker", text: `${at} · ${formatClock(minute)}`, atLabel: at, minute } },
         ...burstWire(at, result.messages, result.newThreads, minute),
-      ])
-      if (startingTrial) {
-        setCeremony("start")
-        setTab("chats")
-        setPane("thread")
-      } else {
-        setTab("home")
-      }
+      ]
+      enqueue(lines)
+      watchIncoming(lines, startingTrial ? "trial-chat" : undefined)
+      popBear(result.posts)
+      const alreadyIn = ["investigation", "trial", "execution"].includes(gameRef.current.phase)
+      if (result.bodyAnnouncement && !alreadyIn) setBodyOpen(true)
+      if (startingTrial) setCeremony("start")
       setActionDraft("")
     } catch (passError) {
-      setFailed({ kind: "pass" })
-      setError(passError instanceof Error ? passError.message : "Time didn't pass.")
+      const message = passError instanceof Error ? passError.message : "Time didn't pass."
+      if (/not ready to move on/i.test(message)) {
+        setShortOpen(true)
+        setError(null)
+        setFailed(null)
+      } else {
+        setFailed({ kind: "pass" })
+        setError(message)
+      }
     } finally {
       setBusy(null)
     }
@@ -1093,13 +1231,14 @@ export function App() {
         activeThreadId: "main",
       }, at, held.timeline)
     })
-    enqueue([
+    const lines = [
       { threadId: "main", message: { id: nid(), speakerId: "marker", text: `${at} · ${formatClock(minute)}`, atLabel: at, minute } },
       ...burstWire(at, held.messages, held.newThreads, minute),
-    ])
+    ]
+    enqueue(lines)
+    watchIncoming(lines, "main")
+    popBear(held.posts)
     setCeremony(null)
-    setTab("home")
-    setPane("list")
     setActionDraft("")
   }
 
@@ -1156,16 +1295,19 @@ export function App() {
       setGame((current) => {
         const found = clue ? [...new Set([...(current.foundClues || []), clue.id])] : current.foundClues || []
         const casebook = clue && !current.casebook.includes(clue.fact) ? `${current.casebook}\n${clue.fact}`.trim() : current.casebook
-        const doneInvestigating = current.phase === "investigation" && found.length >= currentClues().length
         return withScenario({
           ...current,
           place: place || current.place,
-          locations: { ...(current.locations || {}), [(current.scenario?.playerId || PLAYER_ID)]: place || current.place },
+          locations: { ...(current.locations || {}), ...(result.locations || {}), [(current.scenario?.playerId || PLAYER_ID)]: place || current.place },
+          called: result.called ? { ...(current.called || {}), ...result.called } : current.called,
           status: asMood(current.phase, result.mood || moodFor(current.phase)),
-          actionForPass: current.phase === "investigation" ? (doneInvestigating ? current.pass : current.actionForPass) : current.pass,
+          actionForPass: current.phase === "investigation" ? current.actionForPass : current.pass,
           foundClues: found,
           casebook,
           bodyFinders: result.finders?.length ? [...new Set([...(current.bodyFinders || []), ...result.finders])] : current.bodyFinders,
+          unavailable: Array.isArray(result.unavailable) ? result.unavailable : current.unavailable,
+          hiding: Array.isArray(result.hiding) ? result.hiding : current.hiding,
+          ...(result.seenBody ? markedBody(current, current.chapter, result.seenBody, false) : {}),
           notebook: [
             ...(current.notebook || []),
             {
@@ -1231,7 +1373,7 @@ export function App() {
   }
 
   function messagePerson(id: string) {
-    if (game.deaths.includes(id)) return
+    if (presence(game, id) !== "here") return
     const person = personById(id)
     if (!person) return
     const existing = game.threads.find((item) => item.kind === "dm" && item.memberIds.includes(id))
@@ -1253,6 +1395,18 @@ export function App() {
 
   return (
     <div className="frame" data-theme={trialTheme ? "trial" : "handbook"} data-chat={!wide && tab === "chats" && pane === "thread" ? "open" : "closed"}>
+      {bearToast && (
+        <div className="bear-toast" role="status">
+          <Avatar icon="paw" color="#ff4d8d" size="sm" />
+          <div className="copy">
+            <strong>Monokuma</strong>
+            <p>{bearToast.body}</p>
+          </div>
+          <button type="button" className="dismiss" aria-label="Dismiss announcement" onClick={() => setBearToast(null)}>
+            <Icon name="xmark" />
+          </button>
+        </div>
+      )}
       <header className="top">
         <div className="brand">
           <h1>{game.place}</h1>
@@ -1268,7 +1422,7 @@ export function App() {
         </div>
         <div className="actions">
           {busy && <span className="status">{busy === "pass" ? "Passing time…" : busy === "action" ? "Working out what happens…" : busy === "scenario" ? "Writing a new class…" : "Writing…"}</span>}
-          <button type="button" className="pass" onClick={onPass} disabled={busy !== null || game.heldPass != null || clueGap > 0 || Boolean(game.gameOver)}>
+          <button type="button" className={busy === "pass" ? "pass spinning" : "pass"} onClick={() => void onPass()} disabled={busy !== null || game.heldPass != null || Boolean(game.gameOver)}>
             <Icon name="hourglass-half" />
             <span className="words">{busy === "pass" ? "Passing…" : "Pass time"}</span>
           </button>
@@ -1428,8 +1582,8 @@ export function App() {
                       const other = item.memberIds.map((id) => personById(id)).find((person) => person && person.id !== PLAYER_ID && person.id !== "monokuma")
                       const trialChat = item.id === "trial-chat"
                       const pinned = game.phase === "trial" && trialChat && !item.archived
-                      const icon = item.kind === "main" || trialChat ? "comments" : other?.icon || "user"
-                      const color = item.kind === "main" ? "#e2186a" : trialChat ? "#111" : other?.color || "#e2186a"
+                      const icon = item.kind === "side" ? "user-group" : item.kind === "main" ? "comments" : other?.icon || "user"
+                      const color = item.kind === "side" ? "#6d4a8a" : item.kind === "main" ? "#e2186a" : other?.color || "#e2186a"
                       return (
                         <button
                           key={item.id}
@@ -1465,7 +1619,7 @@ export function App() {
                 <button type="button" className="back" onClick={() => setPane("list")} aria-label="Back to chats">
                   <Icon name="arrow-left" />
                 </button>
-                <Avatar icon={thread.kind === "main" || thread.id === "trial-chat" ? "comments" : otherIcon} color={thread.kind === "main" || thread.id === "trial-chat" ? "#5d7f9a" : otherColor} size="sm" />
+                <Avatar icon={thread.kind === "side" ? "user-group" : thread.kind === "main" ? "comments" : otherIcon} color={thread.kind === "side" ? "#6d4a8a" : thread.kind === "main" ? "#5d7f9a" : otherColor} size="sm" />
                 <div>
                   <h2>{thread.title}</h2>
                   {thread.archived ? (
@@ -1482,7 +1636,15 @@ export function App() {
                       </button>
                     </p>
                   ) : (
-                    <p>{thread.kind === "main" ? `${living} alive` : chatOther?.title || "Private"}</p>
+                    <p>
+                      {thread.kind === "main"
+                        ? `${living} alive`
+                        : chatOther && presence(game, chatOther.id) === "dead"
+                          ? "Deceased"
+                          : chatOther && presence(game, chatOther.id) === "away"
+                            ? "Unavailable"
+                            : chatOther?.title || "Private"}
+                    </p>
                   )}
                 </div>
               </div>
@@ -1491,15 +1653,16 @@ export function App() {
                   {thread.memberIds.map((id) => {
                     const person = personById(id)
                     if (!person) return null
-                    const dead = game.deaths.includes(person.id)
+                    const state = presence(game, person.id)
                     return (
-                      <li key={person.id}>
-                        <Avatar icon={person.icon} color={person.color} dead={dead} size="sm" />
+                      <li key={person.id} className={state === "dead" ? "dead" : undefined}>
+                        <Avatar icon={person.icon} color={person.color} dead={state === "dead"} size="sm" />
                         <span>
                           <strong>{person.name}</strong>
                           <em>{person.title}</em>
                         </span>
-                        {dead && <b>Deceased</b>}
+                        {state === "dead" && <b>Deceased</b>}
+                        {state === "away" && <b>Unavailable</b>}
                       </li>
                     )
                   })}
@@ -1525,15 +1688,15 @@ export function App() {
                   const showName = !mine && !sameBefore
                   const nextBreak = next && next.speakerId !== "marker" && timeKey(next) !== timeKey(message)
                   const endOfRun = !next || next.speakerId !== message.speakerId || next.speakerId === "marker" || nextBreak
-                  const dead = person ? game.deaths.includes(person.id) : false
+                  const dead = person ? presence(game, person.id) === "dead" : false
                   const quoted = message.replyTo ? personById(message.replyTo.speakerId) : undefined
                   return (
                     <div key={message.id} className="turn">
                       {timeBreak && <p className="marker">{messageClock(message)}</p>}
                       <article className={`${mine ? "msg mine" : bear ? "msg bear" : "msg"}${sameBefore ? " follow" : ""}`}>
                         {showName && person && (
-                          <p className="who" style={{ color: bear ? "#111" : person.color }}>
-                            {person.name}
+                          <p className={dead && thread.kind !== "dm" ? "who dead" : "who"} style={dead && thread.kind !== "dm" ? undefined : { color: bear ? "#111" : person.color }}>
+                            {dead && thread.kind !== "dm" ? <span>{person.name}</span> : person.name}
                             {dead && <b>deceased</b>}
                           </p>
                         )}
@@ -1546,6 +1709,17 @@ export function App() {
                           <div className="bubble-wrap">
                             {menuFor === message.id && (
                               <div className="react-menu" role="menu">
+                                {!!message.reactions?.length && (
+                                  <ul className="who-reacted">
+                                    {reactionGroups(message.reactions).map(([icon, froms]) => (
+                                      <li key={icon}>
+                                        <Icon name={icon} />
+                                        <span>{froms.map((id) => (id === PLAYER_ID ? "You" : personById(id)?.name || "Someone")).join(", ")}</span>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                )}
+                                <div className="react-actions">
                                 {REACTIONS.map((icon) => (
                                   <button
                                     key={icon}
@@ -1589,6 +1763,7 @@ export function App() {
                                 >
                                   <Icon name="bookmark" />
                                 </button>
+                                </div>
                               </div>
                             )}
                             <button
@@ -1668,11 +1843,16 @@ export function App() {
                     ) : (
                       <span className="ava-gap" />
                     )}
-                    <p className="typing-dots" aria-label="Typing">
-                      <span />
-                      <span />
-                      <span />
-                    </p>
+                    <div className="typing-who">
+                      {typing?.threadId === thread.id && typing.speakerId !== "marker" && (
+                        <strong>{personById(typing.speakerId)?.name || "Someone"}</strong>
+                      )}
+                      <p className="typing-dots" aria-label={typing?.threadId === thread.id ? `${personById(typing.speakerId)?.name || "Someone"} is typing` : "Typing"}>
+                        <span />
+                        <span />
+                        <span />
+                      </p>
+                    </div>
                   </div>
                 )}
                 <div ref={endRef} />
@@ -1739,7 +1919,7 @@ export function App() {
                     aria-label="Message"
                     rows={1}
                     value={draft}
-                    placeholder={game.gameOver ? "The handbook is closed." : archivedChat ? "This chat is archived." : silenced ? "This chat is silent." : forwarding ? "Add a note (optional)" : replying ? "Reply..." : "Message..."}
+                    placeholder={game.gameOver ? "The handbook is closed." : archivedChat ? "This chat is archived." : silenced ? "They can't be reached." : forwarding ? "Add a note (optional)" : replying ? "Reply..." : "Message..."}
                     disabled={silenced || busy !== null || Boolean(game.gameOver)}
                     onChange={(event) => setDraft(event.target.value)}
                     onKeyDown={(event) => {
@@ -1774,21 +1954,22 @@ export function App() {
               />
               <ul className="roster">
                 {contacts.map((person) => {
-                  const dead = game.deaths.includes(person.id)
+                  const state = presence(game, person.id)
                   const bond = bondFor(game.bonds, person.id)
+                  const label = state === "dead" ? "Deceased" : state === "away" ? "Unavailable" : bond.label
                   return (
                     <li key={person.id}>
                       <button
                         type="button"
-                        className={`person${contactId === person.id ? " on" : ""}${dead ? " dead" : ""}`}
+                        className={`person${contactId === person.id ? " on" : ""}${state === "dead" ? " dead" : state === "away" ? " away" : ""}`}
                         onClick={() => setContactId(person.id)}
                       >
-                        <Avatar icon={person.icon} color={person.color} dead={dead} />
+                        <Avatar icon={person.icon} color={person.color} dead={state === "dead"} />
                         <span>
                           <strong>{person.name}</strong>
                           <em>{person.title}</em>
                         </span>
-                        <b className={dead ? "gone" : ""}>{dead ? "Deceased" : bond.label}</b>
+                        <b className={state === "here" ? "" : "gone"}>{label}</b>
                       </button>
                     </li>
                   )
@@ -1796,13 +1977,13 @@ export function App() {
               </ul>
             </div>
             {contact && contact.id !== PLAYER_ID && (
-              <article className="detail student-file">
+              <article className={`detail student-file${presence(game, contact.id) === "dead" ? " dead" : presence(game, contact.id) === "away" ? " away" : ""}`}>
                 <div className="file-banner" style={{ background: `linear-gradient(160deg, ${contact.color}, #1b1b1b 140%)` }}>
                   <button type="button" className="back" onClick={() => setContactId(null)} aria-label="All students">
                     <Icon name="arrow-left" />
                   </button>
                 </div>
-                <Avatar icon={contact.icon} color={contact.color} dead={game.deaths.includes(contact.id)} size="lg" />
+                <Avatar icon={contact.icon} color={contact.color} dead={presence(game, contact.id) === "dead"} size="lg" />
                 <h2>{contact.name}</h2>
                 <p className="ultimate">{contact.title}</p>
                 <p className="pronouns">{contact.pronouns}</p>
@@ -1832,10 +2013,10 @@ export function App() {
                   </dl>
                 )}
                 <div className="bond">
-                  <span className="pill">{game.deaths.includes(contact.id) ? "Deceased" : bondFor(game.bonds, contact.id).label}</span>
+                  <span className="pill">{presence(game, contact.id) === "dead" ? "Deceased" : presence(game, contact.id) === "away" ? "Unavailable" : bondFor(game.bonds, contact.id).label}</span>
                   <p>{bondFor(game.bonds, contact.id).note}</p>
                 </div>
-                <button type="button" className="pass" disabled={game.deaths.includes(contact.id)} onClick={() => messagePerson(contact.id)}>
+                <button type="button" className="pass" disabled={presence(game, contact.id) !== "here"} onClick={() => messagePerson(contact.id)}>
                   <Icon name="comments" />
                   Message
                 </button>
@@ -1846,17 +2027,20 @@ export function App() {
 
         {tab === "notebook" && (
           <section className="page notebook">
+            <AcademyMap game={game} />
             {(investigating || (game.pass > (game.actionForPass || 0) && !game.gameOver)) && (
               <form className="action-box" onSubmit={writeAction}>
                 <h2>What do you do next?</h2>
                 <p>
                   {investigating
-                    ? "Look around, or ask someone. Pass time stays off until you have what you need."
+                    ? clueGap > 0
+                      ? "Look around as much as you need. Pass time stays off until you have what you need."
+                      : "Look around as much as you need. Pass time when you are ready."
                     : "What you do is resolved, and a summary of what happened is added to the timeline."}
                 </p>
                 <textarea
                   value={actionDraft}
-                  rows={3}
+                  rows={2}
                   placeholder={investigating ? "I look around before I leave." : "I check the greenhouse before breakfast."}
                   disabled={busy === "action"}
                   onChange={(event) => setActionDraft(event.target.value)}
@@ -1867,7 +2051,6 @@ export function App() {
               </form>
             )}
             <div className="note-block">
-              <h2>Timeline</h2>
               {timeline.length === 0 && <p className="meta">Nothing earlier to write down yet.</p>}
               <ol className="timeline">
                 {timeline.map((entry) => (
@@ -1990,6 +2173,39 @@ export function App() {
               Stay
             </button>
           </div>
+        </div>
+      )}
+      {shortOpen && !game.gameOver && (
+        <div className="ceremony" role="dialog" aria-modal="true" aria-labelledby="short-title">
+          <p className="kicker">Investigation</p>
+          <h2 id="short-title">Not enough yet</h2>
+          <p>You do not have enough to move on. Keep looking and keep talking, or go on without it.</p>
+          <div className="settings-actions">
+            <button type="button" className="pass" onClick={() => setShortOpen(false)}>
+              Keep looking
+            </button>
+            <button
+              type="button"
+              className="texty"
+              disabled={busy !== null}
+              onClick={() => {
+                setShortOpen(false)
+                void onPass(true)
+              }}
+            >
+              Continue anyway
+            </button>
+          </div>
+        </div>
+      )}
+      {bodyOpen && !game.gameOver && (
+        <div className="ceremony" role="dialog" aria-modal="true" aria-labelledby="body-title">
+          <p className="kicker">Body discovery</p>
+          <h2 id="body-title">A body has been discovered</h2>
+          <p>The investigation has begun.</p>
+          <button type="button" className="pass" onClick={() => setBodyOpen(false)}>
+            Begin the investigation
+          </button>
         </div>
       )}
       {game.gameOver && (

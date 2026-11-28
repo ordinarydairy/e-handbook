@@ -1,9 +1,10 @@
 import { clueTest, type Clue } from "./clues"
+import { spokenMotive } from "./motiveLine"
 import { assignLocations } from "./places"
 import { assignProfileIcons } from "./profileIcons"
 import { PEOPLE, roster } from "./people"
 import { chapterOneReveal, type TrialReveal } from "./reveal"
-import type { Bio, Bond, GameState, Person, Phase, Post, PostKind } from "./types"
+import { isPhase, type Bio, Bond, GameState, Person, Phase, Post, PostKind } from "./types"
 
 export const SCENARIO_ICONS = [
   "calculator",
@@ -44,6 +45,8 @@ const SPARE_TALENTS = ["Cartographer", "Glassblower", "Locksmith", "Archivist", 
 
 const PLAN: { chapter: number; day: number; phase: Phase }[] = [
   { chapter: 1, day: 1, phase: "free" },
+  { chapter: 1, day: 1, phase: "afternoon" },
+  { chapter: 1, day: 1, phase: "evening" },
   { chapter: 1, day: 1, phase: "night" },
   { chapter: 1, day: 2, phase: "morning" },
   { chapter: 1, day: 2, phase: "motive" },
@@ -51,14 +54,20 @@ const PLAN: { chapter: number; day: number; phase: Phase }[] = [
   { chapter: 1, day: 3, phase: "morning" },
   { chapter: 1, day: 3, phase: "free" },
   { chapter: 1, day: 3, phase: "night" },
-  { chapter: 1, day: 3, phase: "discovery" },
-  { chapter: 1, day: 3, phase: "investigation" },
-  { chapter: 1, day: 3, phase: "trial" },
-  { chapter: 1, day: 3, phase: "execution" },
+  { chapter: 1, day: 4, phase: "morning" },
+  { chapter: 1, day: 4, phase: "discovery" },
+  { chapter: 1, day: 4, phase: "investigation" },
+  { chapter: 1, day: 4, phase: "trial" },
+  { chapter: 1, day: 4, phase: "execution" },
   { chapter: 2, day: 1, phase: "morning" },
 ]
 
-const MURDER_AT = new Set(["2-night", "3-morning", "3-free", "3-night"])
+const MURDER_AT = new Set(["3-morning", "3-free", "3-night", "4-morning"])
+
+function normalizeMurder(value: string): string {
+  if (value === "2-motive" || value === "2-night") return "3-morning"
+  return MURDER_AT.has(value) ? value : ""
+}
 
 export type ScenarioLine = { speakerId: string; text: string }
 export type ScenarioPost = { authorId: string; kind: PostKind; body: string; comments: { authorId: string; text: string }[] }
@@ -357,21 +366,41 @@ export function buildScenario(value: unknown): Scenario {
   const confession = readConfession(root.confession, text(root.how, 800))
   if (confession.length < 4) throw new Error("The confession came back too short.")
   const namedMurder = text(root.murderAt, 16)
-  const inferredMurder = PLAN.findIndex((slot, index) => {
-    const row = record(Array.isArray(root.beats) ? root.beats[index] : null)
-    const deaths = Array.isArray(row?.deaths) ? row.deaths.map((id) => slug(text(id, 16))) : []
-    return slot.phase !== "execution" && deaths.includes(victimId)
+  const beatRows = (Array.isArray(root.beats) ? root.beats : []).flatMap((item) => {
+    const row = record(item)
+    return row ? [row] : []
   })
-  const pickedMurder = namedMurder === "2-motive" ? "2-night" : namedMurder
-  const inferredKey = inferredMurder >= 0 ? `${PLAN[inferredMurder].day}-${PLAN[inferredMurder].phase}` : ""
-  const murderAt = MURDER_AT.has(pickedMurder) ? pickedMurder : inferredKey === "2-motive" ? "2-night" : MURDER_AT.has(inferredKey) ? inferredKey : ""
-  if (!MURDER_AT.has(murderAt)) throw new Error("The murder needs a time after the motive: 2-night, 3-morning, 3-free, or 3-night.")
-  const murderIndex = PLAN.findIndex((item) => `${item.day}-${item.phase}` === murderAt)
-  const when = murderAt.endsWith("motive") ? "the afternoon, after the motive is revealed" : murderAt.endsWith("morning") ? "the morning" : murderAt.endsWith("free") ? "free time" : "the night"
+  const labeledBeats = beatRows.length !== PLAN.length && beatRows.every((row) => Number(row.day) > 0 && isPhase(text(row.phase, 20)))
+  const beatByKey = new Map<string, Record<string, unknown>>()
+  if (labeledBeats) {
+    for (const row of beatRows) beatByKey.set(`${Number(row.chapter) || 1}-${Number(row.day)}-${text(row.phase, 20)}`, row)
+  }
+  const inferredRow = labeledBeats
+    ? beatRows.find((row) => text(row.phase, 20) !== "execution" && (Array.isArray(row.deaths) ? row.deaths.map((id) => slug(text(id, 16))) : []).includes(victimId))
+    : null
+  const inferredMurder = labeledBeats
+    ? -1
+    : PLAN.findIndex((slot, index) => {
+        const row = beatRows[index]
+        const deaths = Array.isArray(row?.deaths) ? row.deaths.map((id) => slug(text(id, 16))) : []
+        return slot.phase !== "execution" && deaths.includes(victimId)
+      })
+  const inferredKey = inferredRow ? `${Number(inferredRow.day)}-${text(inferredRow.phase, 20)}` : inferredMurder >= 0 ? `${PLAN[inferredMurder].day}-${PLAN[inferredMurder].phase}` : ""
+  const murderAt = normalizeMurder(namedMurder) || normalizeMurder(inferredKey)
+  if (!MURDER_AT.has(murderAt)) throw new Error("The murder needs a time one or two days after the motive: 3-morning, 3-free, 3-night, or 4-morning.")
+  let murderIndex = PLAN.findIndex((item) => `${item.day}-${item.phase}` === murderAt)
+  const motiveIndex = PLAN.findIndex((item) => item.chapter === 1 && item.phase === "motive")
+  if (motiveIndex >= 0 && murderIndex <= motiveIndex) murderIndex = PLAN.findIndex((item) => `${item.day}-${item.phase}` === "3-morning")
+  const when = murderAt === "4-morning" ? "the morning two days after the motive" : murderAt.endsWith("morning") ? "the morning after the motive" : murderAt.endsWith("free") ? "free time the day after the motive" : "the night the day after the motive"
   const beats = PLAN.map((slot, index) => {
-    const row = record(Array.isArray(root.beats) ? root.beats[index] : null)
-    const publicFact = text(row?.publicFact, 360)
-    const instruction = text(row?.instruction, 420)
+    const uniquePhase = slot.phase === "motive" || slot.phase === "discovery" || slot.phase === "investigation" || slot.phase === "trial" || slot.phase === "execution"
+    const row = labeledBeats ? beatByKey.get(`${slot.chapter}-${slot.day}-${slot.phase}`) || (uniquePhase ? beatRows.find((item) => text(item.phase, 20) === slot.phase) : undefined) : beatRows[index]
+    const socialDay = slot.chapter === 1 && slot.day === 1 && (slot.phase === "afternoon" || slot.phase === "evening")
+    const carried = slot.day === 4 && slot.phase === "morning"
+      ? { publicFact: "Two mornings have passed since the motive. The class is tense, and nobody has announced a body.", instruction: "Day 4 morning. This is the latest the killing can happen, two days after the motive. Do not announce a body in this beat." }
+      : null
+    const publicFact = text(row?.publicFact, 360) || (socialDay ? "Students keep talking through the first day. Nobody is hurt." : carried?.publicFact || "")
+    const instruction = text(row?.instruction, 420) || (socialDay ? "Ordinary afternoon or evening on day 1." : carried?.instruction || "")
     if (!publicFact || !instruction) throw new Error(`The ${slot.phase} beat came back empty.`)
     const postRow = record(row?.post)
     const postAuthor = resolveSpeaker(text(postRow?.authorId, 40) || text(postRow?.name, 40))
@@ -394,21 +423,29 @@ export function buildScenario(value: unknown): Scenario {
     }
     if (index === murderIndex) {
       beat.publicFact = `${publicFact} The killing is after the motive, during ${when}. The body has not been announced.`
-      beat.instruction = `${beat.instruction} The murder happens during ${when}, after the motive. Nobody announces a body discovery.`
+      beat.instruction = `${beat.instruction} The murder happens during ${when}, only after Monokuma has announced the motive, and the method comes out of that motive. Nobody announces a body discovery. Monokuma does not name who died or how.`
     }
     if (slot.chapter === 1 && index > murderIndex && slot.phase !== "discovery" && slot.phase !== "investigation" && slot.phase !== "trial" && slot.phase !== "execution") {
       beat.deaths = []
       beat.instruction = `${beat.instruction} The victim is already dead. People may find the body. There is no announcement until three people have found it.`
     }
+    if (slot.chapter === 1 && slot.day === 1 && slot.phase !== "discovery") {
+      beat.deaths = []
+      beat.instruction = `${beat.instruction} Students talk with each other in the class chat, and one of them messages the player privately so the player can get to know them. No death, no motive, no body, and nobody goes missing.`
+    }
+    if (slot.day === 2 && slot.phase === "night") {
+      beat.deaths = []
+      beat.instruction = `${beat.instruction} The motive was announced earlier today. Nobody dies tonight, and nobody is newly missing. The killing is one or two days from now.`
+    }
     if (slot.phase === "motive") {
       beat.deaths = []
-      beat.post = { authorId: "monokuma", kind: "announcement", body: postBody || publicFact }
-      beat.instruction = `${beat.instruction} Monokuma announces this motive in the handbook, in plain words. Nobody dies during the motive. A murder can begin only after time passes.`
+      beat.post = { authorId: "monokuma", kind: "announcement", body: spokenMotive(postBody || publicFact) }
+      beat.instruction = `${beat.instruction} Monokuma's handbook post is him saying the motive out loud: the threat, the offer, or the exposure, in his own voice. He does not say that he announced a motive, and the line is not "Monokuma announced the motive." Students react to the terms he just gave. Nobody dies during the motive or later that night. The killing is the next day, or the morning of the day after that.`
     }
     if (slot.phase === "discovery") {
       beat.deaths = []
-      beat.post = { authorId: "monokuma", kind: "announcement", body: postBody || publicFact }
-      beat.instruction = `${beat.instruction} This announcement is used only after three people have found the body. Investigation starts at that same hour.`
+      beat.post = { authorId: "monokuma", kind: "announcement", body: "A body has been discovered. The investigation begins now. Upupupu." }
+      beat.instruction = `${beat.instruction} This is the second day after the motive, so the body is announced now even if fewer than three people have found it. The announcement does not name who died or where. Investigation starts at that same hour. A student who found the body says so in a post, the class chat, or a private message, and may name who and where. A finder stays silent only when hiding it matters to the plot.`
     }
     if (slot.phase === "investigation") {
       const members = cast.map((student) => student.id).filter((id) => id !== victimId && id !== playerId).slice(0, 3)
@@ -501,9 +538,8 @@ export function retellScenario(
   }
   const oldMurder = current.beats.findIndex((beat) => beat.phase !== "execution" && beat.deaths.includes(current.victimId))
   const requested = text(root.murderAt, 16)
-  let murderAt = requested === "2-motive" ? "2-night" : MURDER_AT.has(requested) ? requested : oldMurder >= 0 ? `${current.beats[oldMurder].day}-${current.beats[oldMurder].phase}` : "3-night"
-  if (murderAt === "2-motive") murderAt = "2-night"
-  if (lock.victimLocked) murderAt = oldMurder >= 0 ? `${current.beats[oldMurder].day}-${current.beats[oldMurder].phase}` : murderAt
+  let murderAt = normalizeMurder(requested) || (oldMurder >= 0 ? normalizeMurder(`${current.beats[oldMurder].day}-${current.beats[oldMurder].phase}`) : "") || "3-morning"
+  if (lock.victimLocked && oldMurder >= 0) murderAt = `${current.beats[oldMurder].day}-${current.beats[oldMurder].phase}`
   let murderIndex = PLAN.findIndex((slot) => `${slot.day}-${slot.phase}` === murderAt)
   if (lock.victimLocked && murderIndex < 0 && oldMurder >= 0) murderIndex = oldMurder
   if (!lock.victimLocked && murderIndex <= here) {
@@ -554,7 +590,7 @@ export function retellScenario(
       publicFact,
       instruction,
       deaths: beat.phase === "execution" ? [killerId] : index === murderIndex ? [victimId] : [],
-      post,
+      post: beat.phase === "motive" && post?.authorId === "monokuma" ? { ...post, body: spokenMotive(post.body) } : post,
       lines: lines.length ? lines : beat.lines,
       dm: dm && dm.speakerId !== playerId ? dm : beat.dm,
     }
@@ -568,7 +604,8 @@ export function retellScenario(
     }
     if (beat.phase === "discovery") {
       next.deaths = []
-      next.post = { authorId: "monokuma", kind: "announcement", body: postBody || publicFact }
+      next.post = { authorId: "monokuma", kind: "announcement", body: "A body has been discovered. The investigation begins now. Upupupu." }
+      next.instruction = `${next.instruction} The announcement does not name who died or where. A finder may say so, or stay silent only when hiding it matters.`
     }
     return next
   })
@@ -675,13 +712,7 @@ export function scenarioState(scenario: Scenario): GameState {
         kind: "main",
         title: "Class Chat",
         memberIds: people.map((person) => person.id),
-        messages: scenario.intro.map((item, index) => ({
-          id: `seed-${index + 1}`,
-          speakerId: item.speakerId,
-          text: item.text,
-          atLabel: at,
-          minute: 7 * 60 + 10,
-        })),
+        messages: [],
       },
     ],
     activeThreadId: "main",

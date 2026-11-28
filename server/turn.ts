@@ -5,7 +5,9 @@ import { asMood, clockAfterPass, formatClock, isPhase, slotLabel, type Bond, typ
 import { geminiJson, isBusyError, isQuotaError, keyStatus, saveApiSettings } from "./gemini"
 import { type Beat, type BondNote } from "./plot"
 import { cluesHeard, matchClue, missingClues } from "../src/clues"
-import { assignLocations, nextPlace, samePlace } from "../src/places"
+import { agreed, invitedRoom, outcomeBrought } from "../src/arrivals"
+import { aliasPlace, assignLocations, nextPlace, samePlace } from "../src/places"
+import { spokenMotive } from "../src/motiveLine"
 import { buildScenario, type Scenario } from "../src/scenario"
 import { generateScenario } from "./generate"
 import { maybeRevisePlot } from "./revise"
@@ -41,6 +43,9 @@ type WireState = {
   actions: string[]
   foundClues: string[]
   bodyFinders: string[]
+  unavailable: string[]
+  hiding: string[]
+  priorLines: { speakerId: string; text: string }[]
   locations: Record<string, string>
   scenario: Scenario | null
 }
@@ -166,9 +171,64 @@ function readState(value: unknown): WireState | null {
     bodyFinders: Array.isArray(record.bodyFinders)
       ? [...new Set(record.bodyFinders.filter((id): id is string => typeof id === "string" && world.known.has(id) && id !== "monokuma"))]
       : [],
+    unavailable: readUnavailable(record.unavailable, world, deaths),
+    hiding: readUnavailable(record.hiding, world, deaths),
+    priorLines: readPriorLines(record.spoken).length
+      ? readPriorLines(record.spoken)
+      : [
+          ...posts.map((post) => ({ speakerId: post.authorId, text: post.body })),
+          ...threads.flatMap((thread) => thread.recent.map((message) => ({ speakerId: message.speakerId, text: message.text }))),
+        ].slice(-80),
     locations: readLocations(record.locations, world),
     scenario,
   }
+}
+
+function readUnavailable(value: unknown, world: World, deaths: string[]): string[] {
+  if (!Array.isArray(value)) return []
+  return [...new Set(value.filter((id): id is string => typeof id === "string" && world.known.has(id) && id !== world.playerId && id !== "monokuma" && !deaths.includes(id)))]
+}
+
+function nextUnavailable(current: string[], unreachable: unknown, reachable: unknown, world: World, deaths: string[], spoken: string[] = [], allowMissing = true): string[] {
+  if (!allowMissing) return []
+  const listed = Array.isArray(unreachable) ? readUnavailable(unreachable, world, deaths) : []
+  const back = new Set(Array.isArray(reachable) ? readUnavailable(reachable, world, deaths) : [])
+  for (const id of [...back]) {
+    const name = personFrom(world, id)?.name
+    if (name && spoken.some((line) => claimsPresent(line, [name]))) back.delete(id)
+  }
+  const kept = current.filter((id) => !deaths.includes(id) && !back.has(id))
+  return [...new Set([...kept, ...listed])]
+}
+
+function nextHiding(current: string[], value: unknown, world: World, deaths: string[]): string[] {
+  if (!Array.isArray(value)) return current.filter((id) => world.known.has(id) && !deaths.includes(id))
+  return readUnavailable(value, world, deaths)
+}
+
+function announcesDiscovery(text: string): boolean {
+  return /\b(?:a\s+body\s+has\s+been\s+discovered|a\s+body\s+was\s+discovered|body\s+discovery|discovered\s+a\s+body)\b/i.test(text)
+}
+
+function monokumaAnnounced(lines: { id: string; text: string }[]): boolean {
+  return lines.some((line) => line.id === "monokuma" && announcesDiscovery(line.text))
+}
+
+function claimsPresent(text: string, names: string[]): boolean {
+  return names.some((name) => {
+    const first = name.split(" ")[0] || ""
+    if (first.length < 3) return false
+    const n = first.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    const negative = new RegExp(String.raw`\b(?:not|n't|never|missing|unaccounted|haven't|have not|didn't|did not|no sign|can't find|cannot find|wasn't|was not)\b[^.!\n]{0,60}\b${n}\b|\b${n}\b[^.!\n]{0,60}\b(?:missing|gone|unaccounted|isn't here|is not here|not here|wasn't there|was not there)\b`, "i")
+    if (negative.test(text)) return false
+    const positive = new RegExp(String.raw`\b${n}\b(?:'s| is| was)?\s+(?:right\s+)?(?:here|alive|fine|okay|ok|safe|back|with us|with me)\b|\b(?:saw|see|seeing|looking at|looked at|found)\s+${n}\b|\b${n}\s+(?:showed up|walked in|strolled|is right here|was right here|just walked)\b`, "i")
+    return positive.test(text)
+  })
+}
+
+function dropPresentClaims<T extends { text: string }>(lines: T[], names: string[]): T[] {
+  if (!names.length) return lines
+  return lines.filter((line) => !claimsPresent(line.text, names))
 }
 
 function readLocations(value: unknown, world: World): Record<string, string> {
@@ -181,11 +241,57 @@ function readLocations(value: unknown, world: World): Record<string, string> {
   return locations
 }
 
+function motivePassed(chapter: number, day: number, phase: string, world: World): boolean {
+  const beats = world.beats
+  if (beats?.length) {
+    const motive = beats.findIndex((beat) => beat.chapter === 1 && beat.phase === "motive")
+    const here = beats.findIndex((beat) => beat.chapter === chapter && beat.day === day && beat.phase === phase)
+    if (motive >= 0) return here > motive
+  }
+  if (chapter > 1 || day > 2) return true
+  return day === 2 && ["night", "discovery", "investigation", "trial", "execution"].includes(phase)
+}
+
+function murderReached(chapter: number, day: number, phase: string, world: World, scenario: WireState["scenario"]): boolean {
+  if (!scenario) return false
+  const beats = world.beats
+  if (beats?.length) {
+    const murder = beats.findIndex((beat) => beat.phase !== "execution" && beat.deaths.includes(scenario.victimId))
+    const here = beats.findIndex((beat) => beat.chapter === chapter && beat.day === day && beat.phase === phase)
+    if (murder < 0 || here < 0) return false
+    return here >= murder
+  }
+  return false
+}
+
+function guardState(state: WireState, world: World): WireState {
+  const scenario = state.scenario
+  if (!scenario) return state
+  const deaths = murderReached(state.chapter, state.day, state.phase, world, scenario)
+    ? state.deaths
+    : state.deaths.filter((id) => id !== scenario.victimId)
+  const unavailable = motivePassed(state.chapter, state.day, state.phase, world) ? state.unavailable : []
+  if (deaths.length === state.deaths.length && unavailable.length === state.unavailable.length && deaths.every((id, index) => id === state.deaths[index])) return state
+  return { ...state, deaths, unavailable }
+}
+
+function monokumaSpoils(text: string, world: World, state: WireState): boolean {
+  const scenario = state.scenario
+  if (!scenario) return false
+  const hay = text.toLowerCase()
+  const victim = world.people.find((person) => person.id === scenario.victimId)
+  const names = [victim?.name, victim?.name.split(" ")[0]].filter((name): name is string => Boolean(name && name.length > 2))
+  if (names.some((name) => hay.includes(name.toLowerCase()))) return true
+  const place = scenario.bodyPlace.trim().toLowerCase()
+  if (place.length > 3 && hay.includes(place)) return true
+  return /\b(?:corpse|the body|a body|found dead|was dead|strangled|poison|stabbed|suffocat|hanged|hanging|overdose)\b/i.test(text)
+}
+
 function phaseLocations(state: WireState, world: World, day: number, phase: string, deaths: string[]): Record<string, string> {
   const locations = assignLocations(world.people.map((person) => person.id), world.playerId, state.place, day, phase)
   const scenario = state.scenario
   if (!scenario) return locations
-  if (deaths.includes(scenario.victimId)) locations[scenario.victimId] = scenario.bodyPlace
+  if (murderReached(state.chapter, state.day, state.phase, world, scenario) && deaths.includes(scenario.victimId)) locations[scenario.victimId] = scenario.bodyPlace
   const murder = world.beats?.find((beat) => beat.phase !== "execution" && beat.deaths.includes(scenario.victimId))
   if (murder && murder.day === day && murder.phase === phase) {
     locations[scenario.victimId] = scenario.bodyPlace
@@ -193,6 +299,89 @@ function phaseLocations(state: WireState, world: World, day: number, phase: stri
   }
   locations[world.playerId] = state.place
   return locations
+}
+
+function livingIds(state: WireState, world: World, ids: string[]): string[] {
+  return ids.filter((id) => id !== world.playerId && id !== "monokuma" && world.known.has(id) && !state.deaths.includes(id) && !state.unavailable.includes(id))
+}
+
+function peopleAsked(text: string, state: WireState, world: World, memberIds: string[]): string[] {
+  const living = livingIds(state, world, memberIds)
+  if (/\b(?:everyone|everybody|you all|all of you)\b/i.test(text)) return living
+  const named = world.people.filter((person) => {
+    if (!living.includes(person.id)) return false
+    const first = person.name.split(" ")[0] || ""
+    return first.length >= 3 && new RegExp(`\\b${first}\\b`, "i").test(text)
+  }).map((person) => person.id)
+  if (named.length) return named
+  if (living.length === 1 && memberIds.length <= 3) return living
+  return []
+}
+
+function readModelArrivals(value: unknown, state: WireState, world: World): { id: string; place: string }[] {
+  if (!Array.isArray(value)) return []
+  const arrivals: { id: string; place: string }[] = []
+  for (const row of value) {
+    const item = asRecord(row)
+    if (!item) continue
+    const id = resolveId(clip(item.id || item.speakerId, 16), world)
+    const place = aliasPlace(clip(item.place, 40))
+    if (!id || !place || !livingIds(state, world, [id]).length) continue
+    arrivals.push({ id, place })
+  }
+  return arrivals
+}
+
+function gatherArrivals(state: WireState, world: World, memberIds: string[], playerText: string, replies: { speakerId: string; text: string }[], modelValue: unknown): { id: string; place: string }[] {
+  if (state.phase === "trial" || state.phase === "execution") return []
+  const asked = invitedRoom(playerText, aliasPlace)
+  const wanted = asked ? peopleAsked(playerText, state, world, memberIds) : []
+  const lines = new Map<string, string[]>()
+  for (const reply of replies) {
+    const bag = lines.get(reply.speakerId) || []
+    bag.push(reply.text)
+    lines.set(reply.speakerId, bag)
+  }
+  const found = new Map<string, string>()
+  for (const id of wanted) {
+    const said = lines.get(id) || []
+    if (!agreed(said)) continue
+    found.set(id, invitedRoom(said.join(" "), aliasPlace) || asked)
+  }
+  for (const arrival of readModelArrivals(modelValue, state, world)) {
+    const said = lines.get(arrival.id) || []
+    if (said.length && !agreed(said)) continue
+    if (!said.length && !wanted.includes(arrival.id)) continue
+    found.set(arrival.id, arrival.place)
+  }
+  return [...found].map(([id, place]) => ({ id, place }))
+}
+
+function gatherActionArrivals(state: WireState, world: World, playerText: string, outcome: string, modelValue: unknown): { id: string; place: string }[] {
+  if (state.phase === "trial" || state.phase === "execution") return []
+  const asked = invitedRoom(playerText, aliasPlace) || invitedRoom(outcome, aliasPlace)
+  const wanted = asked ? peopleAsked(playerText, state, world, world.people.map((person) => person.id)) : []
+  const found = new Map<string, string>()
+  for (const id of wanted) {
+    const person = personFrom(world, id)
+    if (person && outcomeBrought(outcome, person.name)) found.set(id, asked)
+  }
+  for (const arrival of readModelArrivals(modelValue, state, world)) {
+    const person = personFrom(world, arrival.id)
+    const first = person?.name.split(" ")[0] || ""
+    if (!person || first.length < 3 || !new RegExp(`\\b${first}\\b`, "i").test(outcome)) continue
+    if (new RegExp(`\\b${first}\\b[^.]{0,80}\\b(?:refused|declined|stayed|could not|couldn't|did not come|didn't come)\\b`, "i").test(outcome)) continue
+    found.set(arrival.id, arrival.place)
+  }
+  return [...found].map(([id, place]) => ({ id, place }))
+}
+
+function arrivalFinders(state: WireState, world: World, arrivals: { id: string; place: string }[]): string[] {
+  const search = searching(state, world)
+  if (!search) return []
+  const ids = arrivals.filter((arrival) => samePlace(arrival.place, search.place)).map((arrival) => arrival.id)
+  if (ids.length && samePlace(state.place, search.place)) ids.push(world.playerId)
+  return ids
 }
 
 function locationNote(locations: Record<string, string>, world: World, playerPlace: string): string {
@@ -231,54 +420,123 @@ function collectFinders(state: WireState, world: World, lines: { id: string; tex
   return [...have]
 }
 
-function bodyStep(state: WireState, world: World, lines: { id: string; text: string }[]) {
-  const finders = collectFinders(state, world, lines)
-  const opened = Boolean(searching(state, world) && state.bodyFinders.length < 3 && finders.length >= 3)
-  return { finders, advance: opened ? openInvestigation(state, world, finders) : undefined }
+const BODY_NOTICE = "A body has been discovered. The investigation begins now. Upupupu."
+
+function leaksBody(text: string, world: World, state: WireState): boolean {
+  const scenario = state.scenario
+  if (!scenario) return false
+  const victim = world.people.find((person) => person.id === scenario.victimId)
+  const names = [victim?.name, victim?.name.split(" ")[0]].filter((name): name is string => Boolean(name && name.length > 2))
+  const hay = text.toLowerCase()
+  if (names.some((name) => hay.includes(name.toLowerCase()))) return true
+  const place = scenario.bodyPlace.trim()
+  return place.length > 3 && hay.includes(place.toLowerCase())
 }
 
-function openInvestigation(state: WireState, world: World, finders: string[]) {
-  const discovery = world.beats?.find((beat) => beat.phase === "discovery")
+function noticePost(label: string) {
+  return { authorId: "monokuma", timeLabel: label, body: BODY_NOTICE, kind: "announcement" as const }
+}
+
+function publicDiscovery(existing: string): string {
+  const line = "A body has been discovered. The investigation has begun."
+  return existing.includes(line) ? existing : appendCasebook(existing, line)
+}
+
+async function bodyStep(state: WireState, world: World, lines: { id: string; text: string }[], extra: string[] = []) {
+  const finders = [...new Set([...collectFinders(state, world, lines), ...extra.filter((id) => world.known.has(id) && id !== "monokuma")])]
+  const opened = Boolean(searching(state, world) && state.bodyFinders.length < 3 && finders.length >= 3)
+  return { finders, advance: opened ? await openInvestigation(state, world, finders, lines) : undefined }
+}
+
+async function finderAccounts(
+  state: WireState,
+  world: World,
+  finders: string[],
+  said: Set<string>,
+  label: string,
+  posts: { authorId: string; timeLabel: string; body: string; kind: PostKind }[],
+  placed: Placed,
+) {
+  const pending = finders.filter((id) => id !== world.playerId && !said.has(id) && !state.deaths.includes(id))
+  if (!state.scenario || !pending.length) return
+  const who = pending.map((id) => `${personFrom(world, id)?.name || id} (${id})`).join(", ")
+  const system = `You write the moments after a body is officially discovered at Hope's Peak. Monokuma has told the class only that a body was discovered and the investigation has begun. He does not name who died or the room, and you do not write his lines.
+Return JSON only: {"posts":[{"authorId":"","body":"","kind":"observation"}],"messages":[{"speakerId":"","text":""}],"dm":null}
+Each listed finder either says, in their own voice, that they found the body, or is left out entirely if staying silent matters to the plot. A finder who speaks may name who died and where. They use one handbook post, one class-chat message, or a dm to ${world.playerName}. One sentence, under 25 words. Other living students may send one class-chat message reacting to the announcement, without naming who died or the room. Dead students stay silent. dm is {"speakerId":"","text":""} or null.`
+  const user = `${worldBlock(state, world)}
+Finders who have not yet said they found the body: ${who}.
+The announcement already posted: ${BODY_NOTICE}`
+  try {
+    const parsed = await geminiJson(system, user, 1600)
+    const allowed = new Set(pending)
+    for (const post of takePosts(parsed, state.deaths, label, world)) {
+      if (post.authorId === "monokuma") continue
+      if (!allowed.has(post.authorId) && leaksBody(post.body, world, state)) continue
+      posts.push(post)
+    }
+    const speakers = allowedSpeakers(state.threads.find((thread) => thread.id === "main") || state.threads[0], state.deaths, world, [], state.unavailable)
+    for (const message of takeMessages(parsed, speakers, 8, world)) {
+      if (message.speakerId === "monokuma") continue
+      if (!allowed.has(message.speakerId) && leaksBody(message.text, world, state)) continue
+      placed.messages.push({ threadId: "main", ...message })
+    }
+    const record = asRecord(parsed)
+    if (record?.dm) {
+      const dm = asRecord(record.dm)
+      const speakerId = dm ? resolveId(dm.speakerId, world) : ""
+      if (speakerId && allowed.has(speakerId)) placeDm(state, placed, record.dm, state.deaths, world)
+    }
+  } catch (error) {
+    if (!isBusyError(error) && !isQuotaError(error)) console.error(error)
+  }
+}
+
+async function openInvestigation(state: WireState, world: World, finders: string[], lines: { id: string; text: string }[]) {
   const investigation = world.beats?.find((beat) => beat.chapter === 1 && beat.phase === "investigation")
-  const label = slotLabel(1, 3, "investigation")
-  const posts: { authorId: string; timeLabel: string; body: string; kind: PostKind }[] = []
-  if (discovery?.fallbackPost) posts.push({ ...discovery.fallbackPost, timeLabel: label })
-  else if (discovery) posts.push({ authorId: "monokuma", timeLabel: label, body: discovery.publicFact.slice(0, 320), kind: "announcement" as const })
-  if (investigation?.fallbackPost) posts.push({ ...investigation.fallbackPost, timeLabel: label })
-  const messages = (investigation?.fallbackChat || discovery?.fallbackChat || []).flatMap((line) => {
-    const text = cleanLine(line.text, 280, world)
-    return text ? [{ threadId: "main", speakerId: line.speakerId, text }] : []
-  })
+  const label = slotLabel(investigation?.chapter || 1, investigation?.day || 4, "investigation")
+  const posts = [noticePost(label)]
+  const placed: Placed = { messages: [], newThreads: [] }
+  const said = new Set(lines.filter((line) => sawBody(line.text, personFrom(world, state.scenario?.victimId || "")?.name || "", state.scenario?.bodyPlace || "")).map((line) => line.id))
+  await finderAccounts(state, world, finders, said, label, posts, placed)
+  if (investigation?.ensureSide && !state.threads.some((thread) => thread.id === investigation.ensureSide?.id)) {
+    placed.newThreads.push({
+      id: investigation.ensureSide.id,
+      kind: "side",
+      title: investigation.ensureSide.title,
+      memberIds: investigation.ensureSide.memberIds,
+      messages: [{ speakerId: investigation.ensureSide.speakerId, text: investigation.ensureSide.text }],
+    })
+  }
   return {
-    chapter: 1,
-    day: 3,
+    chapter: investigation?.chapter || 1,
+    day: investigation?.day || 4,
     phase: "investigation" as const,
     pass: state.pass + 1,
     timeline: "",
     deaths: state.deaths,
-    summary: remember(discovery?.publicFact, state.summary, 900),
+    summary: remember("A body has been discovered. The investigation has begun.", state.summary, 900),
     bonds: state.bonds,
     peers: state.peers,
     reactions: [],
-    casebook: appendCasebook(appendCasebook(state.casebook, discovery?.publicFact || ""), investigation?.publicFact || ""),
+    casebook: publicDiscovery(state.casebook),
     posts,
-    messages,
-    newThreads: investigation?.ensureSide ? [{
-      id: investigation.ensureSide.id,
-      kind: "side" as const,
-      title: investigation.ensureSide.title,
-      memberIds: investigation.ensureSide.memberIds,
-      messages: [{ speakerId: investigation.ensureSide.speakerId, text: investigation.ensureSide.text }],
-    }] : [],
+    messages: placed.messages,
+    newThreads: placed.newThreads,
     finders,
+    bodyAnnouncement: true,
   }
 }
 
-function roster(world: World, deaths: string[]): string {
+function roster(world: World, deaths: string[], unavailable: string[]): string {
+  const away = new Set(unavailable)
   return world.people.map((person) => {
     const voice = world.voices[person.id]
-    const status = deaths.includes(person.id) ? "DEAD. Cannot speak or post." : "alive."
-    return `${person.name} (${person.id}), ${person.title}, ${person.pronouns}. ${status} ${voice?.personality || ""} Speech: ${voice?.speech || ""} Secret, never stated outright: ${voice?.secret || ""}`
+    const status = deaths.includes(person.id)
+      ? "DEAD. Cannot speak, post, or appear."
+      : away.has(person.id)
+        ? "MISSING. Do not say they are alive, safe, present, or that anyone can see them. They cannot speak or post."
+        : "alive."
+    return `${person.name} (${person.id}), ${person.title}, ${person.pronouns}. ${status} ${voice?.personality || ""} They text like a classmate, in plain words. Do not turn the talent into a metaphor or an analogy, even if a voice note suggests one. Voice, not a slogan and not a craft dialect: ${voice?.speech || ""} Secret, never stated outright: ${voice?.secret || ""}`
   }).join("\n")
 }
 
@@ -347,7 +605,14 @@ function readReactions(value: unknown, recent: Recent[], allowed: Set<string>, w
 
 function worldBlock(state: WireState, world: World): string {
   const dead = state.deaths.length ? state.deaths.map((id) => personFrom(world, id)?.name || id).join(", ") : "nobody"
+  const away = state.unavailable.map((id) => personFrom(world, id)?.name || id)
+  const hiding = state.hiding.map((id) => personFrom(world, id)?.name || id)
   return `Chapter ${state.chapter}, day ${state.day}, ${state.phase}. Clock ${formatClock(state.minute)}. ${world.first} is at ${state.place} (${state.status}). Lost students: ${dead}.
+Missing and unaccounted for: ${away.length ? away.join(", ") : "nobody"}. They cannot be messaged. Do not say they are alive, safe, present, back, or that anyone is looking at them. A student who hopes they are fine, or who claims to see them, is wrong unless they were already off this list.
+${!motivePassed(state.chapter, state.day, state.phase, world) ? "The motive has not been announced. Nobody is dead, nobody is missing, and there is no body. Monokuma does not hint at who will die or how." : !murderReached(state.chapter, state.day, state.phase, world, state.scenario) ? "The motive was announced. The killing has not happened. Nobody is dead or missing, and there is no body. Monokuma does not name a victim or a method." : !["discovery", "investigation", "trial", "execution"].includes(state.phase) ? "There has been no official body announcement. Monokuma does not name who died, where, or how." : ""}
+Hiding so other students cannot see them: ${hiding.length ? hiding.join(", ") : "nobody"}.
+Return "unreachable" as living student ids to add to the missing list. People already missing stay missing. Return "reachable" only for a missing id this turn proves can be texted again, never because someone claims to see them. Use [] otherwise.
+Return "hiding" as the full list of living student ids who are concealing themselves from other students. Use [] when nobody is hiding.
 Public casebook:
 ${state.casebook || "- nothing logged"}
 Compact memory:
@@ -364,8 +629,9 @@ ${state.actions.length ? state.actions.map((action) => `- ${action}`).join("\n")
 Investigation notes already gathered, which are the only facts the trial may add to the body discovery:
 ${state.foundClues.length ? state.foundClues.map((id) => world.clues.find((clue) => clue.id === id)?.fact || id).join("\n") : "- none yet"}
 Students:
-${roster(world, state.deaths)}
-Monokuma (monokuma), headmaster, not a student, cannot die. Cheerful, cruel, puns, upupupu. He posts rules, motives, body discoveries, trials, and punishments.`
+${roster(world, state.deaths, state.unavailable)}
+Monokuma (monokuma), headmaster, not a student, cannot die. Cheerful, cruel, puns, upupupu. He posts rules, motives, body discoveries, trials, and punishments.
+${clauseNote(state.priorLines)}`
 }
 
 function resolveId(raw: unknown, world: World): string | null {
@@ -377,16 +643,134 @@ function resolveId(raw: unknown, world: World): string | null {
   return person?.id || null
 }
 
-function allowedSpeakers(thread: WireThread, deaths: string[], world: World, extraDead: string[] = []): Set<string> {
+function allowedSpeakers(thread: WireThread, deaths: string[], world: World, extraDead: string[] = [], quiet: string[] = []): Set<string> {
   const dead = new Set([...deaths, ...extraDead])
+  const away = new Set(quiet)
   const allowed = new Set<string>()
   const pool = thread.kind === "main" ? world.people.map((person) => person.id) : thread.memberIds
   for (const id of pool) {
-    if (id === world.playerId || dead.has(id)) continue
+    if (id === world.playerId || dead.has(id) || away.has(id)) continue
     allowed.add(id)
   }
   if (thread.kind === "main") allowed.add("monokuma")
   return allowed
+}
+
+function readPriorLines(value: unknown): { speakerId: string; text: string }[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item) => {
+    const row = asRecord(item)
+    const speakerId = clip(row?.speakerId, 40)
+    const text = clip(row?.text, 240)
+    return speakerId && text ? [{ speakerId, text }] : []
+  }).slice(-80)
+}
+
+const CLAUSE_FILLER = new Set("the a an and or but if so to of in on at for with from that this it is was are were be been being i im you we they he she them my your our their just really very about into over there here what when where then than".split(" "))
+
+function clauseWords(text: string): string[] {
+  return text.toLowerCase().replace(/[^a-z0-9'\s]/g, " ").split(/\s+/).filter((word) => word.length > 1)
+}
+
+function clauseHasContent(words: string[]): boolean {
+  return words.filter((word) => word.length >= 5 && !CLAUSE_FILLER.has(word)).length >= 1 && words.length >= 3
+}
+
+function openingClause(text: string): string {
+  const words = clauseWords((text.split(/[,.!?;:—–]/)[0] || "").trim())
+  if (!clauseHasContent(words)) return ""
+  return words.slice(0, 8).join(" ")
+}
+
+const COMMON_WORDS = new Set("about there their would could should going think still where which while after before every something someone because around really please thanks thank okay right maybe actually everyone anybody nothing anything another through without already people person student students school today tonight morning night again never always first thing things gonna wanna just really very what when then than into over here from that this they them your have been were with will into does did done make made look like know want need come came take took tell told said says say much more some such only even also back down well yeah okay sure fine good time room class hope peak".split(" "))
+
+function distinctiveWords(text: string): string[] {
+  const seen = new Set<string>()
+  for (const word of clauseWords(text)) {
+    if (word.length < 6 || COMMON_WORDS.has(word) || CLAUSE_FILLER.has(word) || word === "upupupu") continue
+    seen.add(word)
+  }
+  return [...seen]
+}
+
+function usedClauses(lines: { speakerId: string; text: string }[]): Map<string, string[]> {
+  const map = new Map<string, string[]>()
+  const counts = new Map<string, Map<string, number>>()
+  const add = (id: string, clause: string) => {
+    if (!clause) return
+    const list = map.get(id) || []
+    if (!list.some((item) => item === clause || item.includes(clause) || clause.includes(item))) list.push(clause)
+    map.set(id, list)
+  }
+  for (const line of lines) {
+    add(line.speakerId, openingClause(line.text))
+    const words = clauseWords(line.text)
+    const tally = counts.get(line.speakerId) || new Map<string, number>()
+    for (let size = 3; size <= 6; size++) {
+      for (let index = 0; index + size <= words.length; index++) {
+        const slice = words.slice(index, index + size)
+        if (!clauseHasContent(slice)) continue
+        const gram = slice.join(" ")
+        tally.set(gram, (tally.get(gram) || 0) + 1)
+      }
+    }
+    counts.set(line.speakerId, tally)
+  }
+  for (const [id, tally] of counts) {
+    for (const [gram, count] of tally) if (count >= 1) add(id, gram)
+  }
+  return map
+}
+
+function reusesClause(text: string, clauses: string[]): boolean {
+  const hay = ` ${clauseWords(text).join(" ")} `
+  return clauses.some((clause) => clause.length > 0 && hay.includes(` ${clause} `))
+}
+
+function echoesLine(text: string, earlier: string): boolean {
+  const prior = new Set(distinctiveWords(earlier))
+  const shared = distinctiveWords(text).filter((word) => prior.has(word))
+  return shared.length >= 2 || shared.some((word) => word.length >= 8)
+}
+
+function dropRepeated<T extends { speakerId: string; text: string }>(lines: T[], history: { speakerId: string; text: string }[]): T[] {
+  const prior = usedClauses(history)
+  const pets = new Map<string, Set<string>>()
+  for (const line of history) {
+    if (line.speakerId === "monokuma") continue
+    const bag = pets.get(line.speakerId) || new Set<string>()
+    for (const word of distinctiveWords(line.text)) if (word.length >= 7) bag.add(word)
+    pets.set(line.speakerId, bag)
+  }
+  const seen = history.map((line) => ({ speakerId: line.speakerId, text: line.text }))
+  return lines.filter((line) => {
+    if (reusesClause(line.text, prior.get(line.speakerId) || [])) return false
+    if (seen.some((item) => item.speakerId === line.speakerId && echoesLine(line.text, item.text))) return false
+    if (line.speakerId !== "monokuma" && distinctiveWords(line.text).some((word) => word.length >= 7 && pets.get(line.speakerId)?.has(word))) return false
+    seen.push(line)
+    for (const word of distinctiveWords(line.text)) {
+      if (word.length < 7 || line.speakerId === "monokuma") continue
+      const bag = pets.get(line.speakerId) || new Set<string>()
+      bag.add(word)
+      pets.set(line.speakerId, bag)
+    }
+    return true
+  })
+}
+
+function clauseNote(lines: { speakerId: string; text: string }[]): string {
+  const pets = new Map<string, string[]>()
+  for (const line of lines) {
+    if (line.speakerId === "monokuma") continue
+    const bag = pets.get(line.speakerId) || []
+    for (const word of distinctiveWords(line.text)) {
+      if (word.length >= 7 && !bag.includes(word)) bag.push(word)
+    }
+    if (bag.length) pets.set(line.speakerId, bag)
+  }
+  const rows = [...pets.entries()].flatMap(([id, words]) => (words.length ? [`${id}: ${words.slice(0, 8).join(", ")}`] : []))
+  if (!rows.length) return ""
+  return `Words this student already used. Do not use them again, and do not paraphrase that student's last text. A speech habit is not a slogan.\n${rows.join("\n")}`
 }
 
 function burst(speakerId: string, text: string, max = 4): { speakerId: string; text: string }[] {
@@ -475,7 +859,7 @@ function placeDm(state: WireState, placed: Placed, value: unknown, deaths: strin
   if (!record) return
   const speakerId = resolveId(record.speakerId, world)
   const text = cleanLine(record.text, 220, world)
-  if (!speakerId || speakerId === world.playerId || speakerId === "monokuma" || !text || deaths.includes(speakerId)) return
+  if (!speakerId || speakerId === world.playerId || speakerId === "monokuma" || !text || deaths.includes(speakerId) || state.unavailable.includes(speakerId)) return
   const person = personFrom(world, speakerId)
   if (!person) return
   placeLine(state, placed, speakerId, text, "dm", person.name, [speakerId], world)
@@ -487,7 +871,7 @@ function placeSide(state: WireState, placed: Placed, value: unknown, deaths: str
   const speakerId = resolveId(record.speakerId, world)
   const text = cleanLine(record.text, 220, world)
   const title = clip(record.title, 40)
-  if (!speakerId || !text || !title || deaths.includes(speakerId) || speakerId === world.playerId) return
+  if (!speakerId || !text || !title || deaths.includes(speakerId) || state.unavailable.includes(speakerId) || speakerId === world.playerId) return
   const memberIds = Array.isArray(record.memberIds)
     ? record.memberIds.flatMap((id) => {
         const resolved = resolveId(id, world)
@@ -496,7 +880,7 @@ function placeSide(state: WireState, placed: Placed, value: unknown, deaths: str
     : []
   if (!memberIds.includes(speakerId)) memberIds.push(speakerId)
   if (!memberIds.includes(world.playerId)) memberIds.push(world.playerId)
-  const living = memberIds.filter((id) => id === world.playerId || !deaths.includes(id))
+  const living = memberIds.filter((id) => id === world.playerId || (!deaths.includes(id) && !state.unavailable.includes(id)))
   if (living.filter((id) => id !== world.playerId).length < 2) return
   const id = forcedId || `side-${slug(title)}`
   const lines = burst(speakerId, text)
@@ -528,16 +912,21 @@ function mergeBonds(existing: Bond[], incoming: unknown, scripted: BondNote[] | 
 
 async function runChat(state: WireState, threadId: string, text: string) {
   const world = worldFor(state.scenario)
+  state = guardState(state, world)
   const thread = state.threads.find((item) => item.id === threadId)
   const playerText = cleanLine(text, 1200, world)
   if (!thread || !playerText) throw new Error("That message had nowhere to land.")
   if (thread.archived) throw new Error("That chat is archived.")
   if (!thread.memberIds.includes(world.playerId) && thread.kind !== "main") throw new Error("You are not in that chat.")
-  const allowed = allowedSpeakers(thread, state.deaths, world)
+  if (thread.kind === "dm") {
+    const other = thread.memberIds.find((id) => id !== world.playerId)
+    if (other && (state.deaths.includes(other) || state.unavailable.includes(other))) throw new Error("They can't be reached.")
+  }
+  const allowed = allowedSpeakers(thread, state.deaths, world, [], state.unavailable)
   if (!allowed.size) throw new Error("No one in that chat can answer.")
   const main = state.threads.find((item) => item.id === "main")
   const mode = thread.kind === "dm" ? "private message" : thread.kind === "side" ? "small group" : "class chat"
-  const social = `,"reactions":[{"messageId":"","icon":"heart","from":""}],"bonds":[{"id":"","label":"Friendly","note":""}],"peers":[{"a":"","b":"","label":"Tense","note":""}]}`
+  const social = `,"reactions":[{"messageId":"","icon":"heart","from":""}],"bonds":[{"id":"","label":"Friendly","note":""}],"peers":[{"a":"","b":"","label":"Tense","note":""}],"unreachable":[],"reachable":[],"hiding":[],"arrivals":[{"id":"","place":""}]}`
   const shape =
     thread.kind === "dm"
       ? `{"messages":[{"speakerId":"${[...allowed][0]}","text":""}]${social}`
@@ -545,10 +934,10 @@ async function runChat(state: WireState, threadId: string, text: string) {
   const forwarded = /forwarded a saved/i.test(playerText)
   const rules =
     thread.kind === "dm"
-      ? "Write 1 to 4 texts from that one student only. If they have two or three sentences, those are separate messages in a row with the same speakerId."
+      ? "Write 1 to 4 texts from that one student only. If they have two or three sentences, those are separate messages in a row with the same speakerId. If they were asked to come to a room, they may accept or refuse. An acceptance adds one arrivals entry with their id and that room. A refusal adds nothing."
       : thread.kind === "side"
-        ? `Write 2 to 6 texts from living members of this group, never ${world.first}. The same person may send up to 3 messages in a row. Set dm and sideGroup to null.`
-        : `Write 4 to 8 texts from living students, never ${world.first}. The same person may send up to 3 messages in a row. They answer what ${world.subject} just said, this phase, and the known facts. Monokuma speaks only if ${world.first} asked about the rules, a motive, a body, or a trial, and then once. dm and sideGroup are usually null. At most one of them, and only if ${world.possessive} message clearly earns a private warning or a small group.`
+        ? `Write 2 to 6 texts from living members of this group, never ${world.first}. The same person may send up to 3 messages in a row. Set dm and sideGroup to null. Anyone marked MISSING is unaccounted for. Do not say they are alive, fine, here, or that a member is looking at them. If ${world.first} asks someone to come to a room, that member may accept or refuse. An acceptance adds an arrivals entry with their id and the room. A refusal adds nothing.`
+        : `Write 4 to 8 texts from living students, never ${world.first}. The same person may send up to 3 messages in a row. They answer what ${world.subject} just said, this phase, and the known facts. Anyone marked MISSING is unaccounted for. Do not say they are alive, fine, here, or that someone is looking at them. Monokuma speaks only if ${world.first} asked about the rules, a motive, a body, or a trial, and then once. If Monokuma says a body has been discovered, that is the official announcement. dm and sideGroup are usually null. At most one of them, and only if ${world.possessive} message clearly earns a private warning or a small group. If ${world.first} asks someone to come to a room, that student may accept or refuse in ordinary words. An acceptance also adds an arrivals entry with their id and the room they are going to. A refusal adds nothing. Do not send the dead or the missing.`
   const savedRule = forwarded
     ? ` ${world.first} forwarded a saved post or message. ${world.subjectCap} did not write the saved words. Every reply must acknowledge that ${world.subject} sent something ${world.subject} saved, then they may react to the contents or ${world.possessive} note.`
     : ""
@@ -562,7 +951,7 @@ The player is ${world.playerName}, the ${player?.title || "Ultimate student"}. O
 Talk from this cast and this casebook only. Do not import names, rooms, or clues from any other class.
 This turn is the ${mode}. ${rules}${savedRule}${state.phase === "trial" || thread.id === "trial-chat" ? " The trial room is locked. Nobody may leave, open a door, or fetch a new fact. Use only the casebook and the investigation notes already gathered. If a red herring comes up, one reply settles it with a gathered fact and the next message moves on. Do not circle." : ""}${investigationTalk}
 reactions: up to 3 taps on messages already in the transcript. icon is heart, thumbs-up, thumbs-down, question, or face-laugh. from is someone in this chat, never ${world.first}, and never the author of that message. messageId is the id in brackets. React to ${world.first} and to other students when a classmate actually would. bonds: only students whose relationship with ${world.first} changed. peers: only pairs of other students whose private relationship changed. Never mention a label or that a relationship changed.
-They text like themselves in a normal high school group chat. Contractions, plain words, and a direct reply to the last message. One sentence per message. A second or third bubble from the same person is how they keep talking, not a new speech. No riddles, no aphorisms, no metaphors standing in for a personality, no stage directions, no second-person speeches, no quotable closers. They can be scared, rude, kind, or funny the way a classmate is. Each text is one sentence under 25 words.
+They text like themselves in a normal high school group chat. Contractions, plain words, and a direct reply to the last message. One sentence per message. A second or third bubble from the same person is how they keep talking, not a new speech. No riddles, no aphorisms, no talent analogies, no metaphors standing in for a personality, no stage directions, no second-person speeches, no quotable closers, and no catchphrase they have already used. A swimmer does not call a choice a lane. A nurse does not call a mood a symptom unless they are treating someone. They can be scared, rude, kind, or funny the way a classmate is. Each text is one sentence under 25 words.
 No asterisks, no narration, no hashtags.
 Return JSON only: ${shape}`
   const user = `${worldBlock(state, world)}
@@ -577,7 +966,9 @@ ${playerText}
 
 Reply to that. Speakers must be ids from: ${[...allowed].join(", ")}.`
   const parsed = await geminiJson(system, user, thread.kind === "main" ? 8000 : 4000)
-  const messages = takeMessages(parsed, allowed, thread.kind === "dm" ? 6 : 14, world)
+  const missing = state.unavailable.map((id) => personFrom(world, id)?.name || "").filter((name) => name.length > 2)
+  const quiet = dropRepeated(dropPresentClaims(takeMessages(parsed, allowed, thread.kind === "dm" ? 6 : 14, world), missing), state.priorLines)
+  const messages = ["discovery", "investigation", "trial", "execution"].includes(state.phase) ? quiet : quiet.filter((message) => message.speakerId !== "monokuma" || !monokumaSpoils(message.text, world, state))
   if (!messages.length) throw new Error("Nobody answered. Try once more.")
   const placed: Placed = {
     messages: messages.map((message) => ({ threadId: thread.id, ...message })),
@@ -588,11 +979,25 @@ Reply to that. Speakers must be ids from: ${[...allowed].join(", ")}.`
     if (record?.dm) placeDm(state, placed, record.dm, state.deaths, world)
     else if (record?.sideGroup) placeSide(state, placed, record.sideGroup, state.deaths, world)
   }
+  placed.messages = dropRepeated(placed.messages, state.priorLines)
+  placed.newThreads = placed.newThreads.flatMap((group) => {
+    const kept = dropRepeated(dropPresentClaims(group.messages, missing), state.priorLines)
+    return kept.length ? [{ ...group, messages: kept }] : []
+  })
   const record = asRecord(parsed)
   const reactions = readReactions(record?.reactions, thread.recent, allowed, world)
   const heard = state.phase === "investigation"
     ? cluesHeard(world.clues, placed.messages.map((message) => message.text).join("\n"), state.foundClues)
     : []
+  const spoken = [{ id: world.playerId, text: playerText }, ...placed.messages.map((message) => ({ id: message.speakerId, text: message.text })), ...placed.newThreads.flatMap((thread) => thread.messages.map((message) => ({ id: message.speakerId, text: message.text })))]
+  const announcedState = state.scenario ? { ...state, deaths: [...new Set([...state.deaths, state.scenario.victimId])] } : state
+  const announced = state.scenario && monokumaAnnounced(spoken) && state.phase !== "investigation" && state.phase !== "trial" && state.phase !== "execution"
+    ? await openInvestigation(announcedState, world, collectFinders(announcedState, world, spoken), spoken)
+    : undefined
+  const arrivals = gatherArrivals(state, world, thread.memberIds, playerText, messages, record?.arrivals)
+  const arrived = Object.fromEntries(arrivals.map((arrival) => [arrival.id, arrival.place]))
+  const stepped = announced ? { finders: announced.finders, advance: announced } : await bodyStep(state, world, spoken, arrivalFinders(state, world, arrivals))
+  const said = spoken.map((line) => line.text)
   return {
     messages: placed.messages,
     newThreads: placed.newThreads.slice(0, 1),
@@ -600,15 +1005,48 @@ Reply to that. Speakers must be ids from: ${[...allowed].join(", ")}.`
     bonds: mergeBonds(state.bonds, record?.bonds, undefined, state.deaths, world),
     peers: mergePeers(state.peers, record?.peers, world),
     clueIds: heard.map((clue) => clue.id),
-    ...bodyStep(state, world, [{ id: world.playerId, text: playerText }, ...placed.messages.map((message) => ({ id: message.speakerId, text: message.text }))]),
+    ...(arrivals.length ? { locations: arrived, called: arrived } : {}),
+    ...stepped,
+    unavailable: nextUnavailable(state.unavailable, record?.unreachable, record?.reachable, world, announced?.deaths || state.deaths, said, motivePassed(state.chapter, state.day, state.phase, world)),
+    hiding: nextHiding(state.hiding, record?.hiding, world, announced?.deaths || state.deaths),
     ...(await takenPlot(state, `${playerText}\n${placed.messages.map((message) => message.text).join("\n")}`)),
   }
+}
+
+function bearComments(value: unknown, world: World): { authorId: string; text: string }[] {
+  if (!Array.isArray(value)) return []
+  const comments: { authorId: string; text: string }[] = []
+  for (const row of value) {
+    const item = asRecord(row)
+    if (!item) continue
+    const authorId = resolveId(item.authorId, world)
+    const text = cleanLine(item.text, 220, world)
+    if (authorId !== "monokuma" || !text || comments.some((comment) => comment.text === text)) continue
+    comments.push({ authorId, text })
+    if (comments.length >= 3) break
+  }
+  return comments
+}
+
+type FeedPost = { authorId: string; timeLabel: string; body: string; kind: PostKind; comments?: { authorId: string; text: string }[] }
+
+function foldBear(posts: FeedPost[]): FeedPost[] {
+  const indexes = posts.flatMap((post, index) => (post.authorId === "monokuma" ? [index] : []))
+  if (!indexes.length) return posts
+  const first = posts[indexes[0]]
+  const comments = [...(first.comments || [])]
+  for (const index of indexes.slice(1)) {
+    const text = posts[index].body
+    if (text && text !== first.body && !comments.some((comment) => comment.text === text)) comments.push({ authorId: "monokuma", text })
+  }
+  const announcement: FeedPost = { ...first, kind: "announcement", ...(comments.length ? { comments: comments.slice(0, 3) } : {}) }
+  return posts.flatMap((post, index) => (index === indexes[0] ? [announcement] : indexes.includes(index) ? [] : [post]))
 }
 
 function takePosts(value: unknown, deaths: string[], label: string, world: World) {
   const record = asRecord(value)
   const rows = record && Array.isArray(record.posts) ? record.posts : []
-  const posts: { authorId: string; timeLabel: string; body: string; kind: PostKind }[] = []
+  const posts: FeedPost[] = []
   for (const row of rows) {
     const item = asRecord(row)
     if (!item) continue
@@ -616,10 +1054,17 @@ function takePosts(value: unknown, deaths: string[], label: string, world: World
     const body = cleanLine(item.body, 320, world)
     const kind = typeof item.kind === "string" && KINDS.has(item.kind as PostKind) ? (item.kind as PostKind) : "observation"
     if (!authorId || authorId === world.playerId || !body || deaths.includes(authorId)) continue
-    posts.push({ authorId, timeLabel: clip(item.timeLabel, 48) || label, body, kind })
+    const comments = authorId === "monokuma" ? bearComments(item.comments, world) : []
+    posts.push({ authorId, timeLabel: clip(item.timeLabel, 48) || label, body, kind, ...(comments.length ? { comments } : {}) })
     if (posts.length >= 5) break
   }
   return posts
+}
+
+function trialOpening(line: string): string {
+  const text = line.trim()
+  if (/trial|vote|bolt|notes|locked/i.test(text)) return text
+  return "The bolts are in. Use the notes you already took. The vote stays shut."
 }
 
 function applyBeatAnchors(state: WireState, beat: Beat, parsed: unknown, deaths: string[], label: string, world: World) {
@@ -634,7 +1079,7 @@ function applyBeatAnchors(state: WireState, beat: Beat, parsed: unknown, deaths:
   }
   if (!posts.length) throw new Error("The handbook feed came back empty. Try passing time again.")
   const main = state.threads.find((thread) => thread.id === "main") || state.threads[0]
-  const allowed = allowedSpeakers(main, deaths, world, beat.deaths)
+  const allowed = allowedSpeakers(main, deaths, world, beat.deaths, state.unavailable)
   const chat = takeMessages(parsed, allowed, 14, world)
   const spoken = chat.length
     ? chat
@@ -673,7 +1118,7 @@ function applyBeatAnchors(state: WireState, beat: Beat, parsed: unknown, deaths:
         kind: "side",
         title: "Trial chat",
         memberIds,
-        messages: [{ speakerId: "monokuma", text: world.trialLine }],
+        messages: [{ speakerId: "monokuma", text: trialOpening(world.trialLine) }],
       })
     }
   }
@@ -684,20 +1129,17 @@ function applyBeatAnchors(state: WireState, beat: Beat, parsed: unknown, deaths:
 
 async function runAction(state: WireState, text: string) {
   const world = worldFor(state.scenario)
+  state = guardState(state, world)
   const clean = clip(text, 280)
   if (!clean) throw new Error("Write what you do first.")
   if (state.phase === "investigation") {
-    if (!missingClues(world.clues, state.foundClues).length) throw new Error("There is nothing new to check.")
     const clue = matchClue(world.clues, clean, state.foundClues)
-    if (!clue) {
-      return { outcome: "Nothing there added to what you already know.", place: state.place, clueId: "", mood: "Uncertain" }
-    }
-    return { outcome: clue.outcome, place: nextPlace(state.place, clue.place, clean, clue.outcome), clueId: clue.id, mood: "Alert" }
+    if (clue) return { outcome: clue.outcome, place: nextPlace(state.place, clue.place, clean, clue.outcome), clueId: clue.id, mood: "Alert" }
   }
   const search = searching(state, world)
   const system = `You resolve one action ${world.playerName} just wrote in ${world.possessive} notebook at Hope's Peak Academy. Japanese students with Ultimate talents. Monokuma is the headmaster. Do not quote or reconstruct scenes from published games.
-Return JSON only: {"outcome":"","place":"","mood":""}
-outcome is a short account of what happened, 2 or 3 sentences, past tense, only what ${world.first} could see, hear, or be told. Concrete and plain. No dialogue quotes, no second person, no culprit, no secret, no new death, and no verdict. If a door is locked, a room is closed, or the person is dead, the outcome is that ${world.subject} could not do it and why. place is the room ${world.subject} is in when it ends, or an empty string if ${world.subject} stays put. mood is one to three words for how ${world.first} feels afterward, with no sentence and no description of what ${world.subject} did.${search ? ` If ${world.subject} finds ${search.victimName.split(" ")[0]} or the body in ${search.place}, say that plainly. Do not call a body discovery for the whole class.` : ""}`
+Return JSON only: {"outcome":"","place":"","mood":"","unreachable":[],"reachable":[],"hiding":[],"arrivals":[{"id":"","place":""}]}
+outcome is a short account of what happened, 2 or 3 sentences, past tense, only what ${world.first} could see, hear, or be told. Concrete and plain. No talent metaphors, no dialogue quotes, no second person, no culprit, no secret, no new death, and no verdict. During an investigation the player may look around as many times as they want. If a door is locked, a room is closed, or the person is dead, the outcome is that ${world.subject} could not do it and why. place is the room ${world.subject} is in when it ends, or an empty string if ${world.subject} stays put. mood is one to three words for how ${world.first} feels afterward, with no sentence and no description of what ${world.subject} did. If ${world.first} asks living students to come to a room, each one may agree or refuse. Name who agreed and the room. arrivals lists only students who agreed, with the room they reach. If that room holds an unannounced body, arriving means they find it. Do not announce a discovery for the whole class.${search ? ` If ${world.subject} finds ${search.victimName.split(" ")[0]} or the body in ${search.place}, say that plainly. Do not call a body discovery for the whole class.` : ` There is no body to find. Do not describe a corpse, a death, or a missing student.`}`
   const user = `${worldBlock(state, world)}
 
 ${world.first} writes this as what ${world.subject} does now:
@@ -706,12 +1148,19 @@ ${clean}
 Resolve only this action. Do not write handbook posts, chat messages, or ${world.possessive} next plan. Dead students cannot answer or appear alive. Do not name who killed anyone.`
   const parsed = await geminiJson(system, user, 2000)
   const record = asRecord(parsed)
-  const outcome = clip(record?.outcome, 500)
+  let outcome = clip(record?.outcome, 500)
   if (!outcome) throw new Error("The notebook didn't come back with an outcome.")
   const place = clip(record?.place, 40)
   const stood = nextPlace(state.place, place, clean, outcome)
-  const saw = state.scenario && state.deaths.includes(state.scenario.victimId) && samePlace(stood, state.scenario.bodyPlace) ? ` found the body in ${state.scenario.bodyPlace}` : ""
-  return { outcome, place: stood, clueId: "", mood: asMood(state.phase, clip(record?.mood, 40)), ...bodyStep(state, world, [{ id: world.playerId, text: `${clean} ${outcome}${saw}` }]), ...(await takenPlot(state, `${clean} What happened: ${outcome}`)) }
+  const killing = murderReached(state.chapter, state.day, state.phase, world, state.scenario)
+  if (!killing && /\b(?:body|corpse|dead|killed|murder|not breathing|no pulse)\b/i.test(outcome)) {
+    outcome = "The room was ordinary. Everyone who should have been there was still around, and nobody was hurt."
+  }
+  const saw = killing && state.scenario && state.deaths.includes(state.scenario.victimId) && samePlace(stood, state.scenario.bodyPlace) ? ` found the body in ${state.scenario.bodyPlace}` : ""
+  const actionLines = [`${clean} ${outcome}${saw}`]
+  const arrivals = gatherActionArrivals(state, world, clean, outcome, record?.arrivals)
+  const arrived = Object.fromEntries(arrivals.map((arrival) => [arrival.id, arrival.place]))
+  return { outcome, place: stood, clueId: "", mood: asMood(state.phase, clip(record?.mood, 40)), seenBody: saw ? state.scenario?.bodyPlace || "" : "", ...(arrivals.length ? { locations: arrived, called: arrived } : {}), unavailable: nextUnavailable(state.unavailable, record?.unreachable, record?.reachable, world, state.deaths, actionLines, motivePassed(state.chapter, state.day, state.phase, world)), hiding: nextHiding(state.hiding, record?.hiding, world, state.deaths), ...(await bodyStep(state, world, [{ id: world.playerId, text: actionLines[0] }], arrivalFinders(state, world, arrivals))), ...(await takenPlot(state, `${clean} What happened: ${outcome}`)) }
 }
 
 async function takenPlot(state: WireState, event: string) {
@@ -719,23 +1168,24 @@ async function takenPlot(state: WireState, event: string) {
   return scenario ? { scenario } : {}
 }
 
-async function runPass(state: WireState) {
-  if (state.phase === "investigation" && missingClues(worldFor(state.scenario).clues, state.foundClues).length) {
+async function runPass(state: WireState, force = false) {
+  if (!force && state.phase === "investigation" && missingClues(worldFor(state.scenario).clues, state.foundClues).length) {
     throw new Error("You are not ready to move on.")
   }
   const revised = await maybeRevisePlot(state, `Time is about to pass. Recent actions:\n${state.actions.join("\n") || "none"}`)
   if (revised) state = { ...state, scenario: revised }
   const world = worldFor(state.scenario)
+  state = guardState(state, world)
   const foundBodies = state.scenario && state.deaths.includes(state.scenario.victimId) ? state.bodyFinders.length : 0
   const beat = beatAfter(world, state.chapter, state.day, state.phase, state.deaths, foundBodies)
   const label = slotLabel(beat.chapter, beat.day, beat.phase)
-  const deathsAfter = [...new Set([...state.deaths, ...beat.deaths])]
+  const deathsAfter = [...new Set([...state.deaths, ...beat.deaths])].filter((id) => state.scenario && id === state.scenario.victimId ? murderReached(beat.chapter, beat.day, beat.phase, world, state.scenario) : true)
   const system = `You write the next Hope's Peak handbook feed for an original killing game, plus a few in-character texts. Japanese students with Ultimate talents. Monokuma is the headmaster. Do not quote or reconstruct scenes from published games.
 Posts are short forum posts, not chapters. Students text like themselves. Never write as ${world.playerName}. Dead students stay silent. Do not import names or clues from any other class. During a trial, students are locked in the trial room and may use only facts already in the casebook. If a red herring is raised, one reply settles it and the talk moves on.
 Do not name a culprit before the punishment beat. On the punishment beat, Monokuma may name the blackened the beat already names.
 Return JSON only:
-{"posts":[{"authorId":"","timeLabel":"","body":"","kind":"announcement"}],"messages":[{"speakerId":"","text":""}],"dm":null,"sideGroup":null,"summary":"","reactions":[{"messageId":"","icon":"heart","from":""}],"bonds":[{"id":"","label":"Friendly","note":""}],"peers":[{"a":"","b":"","label":"Tense","note":""}]}
-kind is announcement, rumor, notice, or observation. 4 posts, each under 45 words. 4 to 8 class-chat texts from living students. One sentence per text, under 25 words. The same student may send two or three texts in a row. They text like high school classmates: contractions and a direct reply. No riddles, aphorisms, or one-line speeches. summary under 120 words. reactions tap existing class-chat ids in brackets, never from ${world.first} and never from the message's author. bonds: only students whose relationship with ${world.first} changed. peers: only other students' private relationships with each other. label one of Stranger, Acquaintance, Friendly, Close, Tense, Suspicious, Grieving. note under 30 words. Never mention a label in the texts.`
+{"posts":[{"authorId":"","timeLabel":"","body":"","kind":"announcement"}],"messages":[{"speakerId":"","text":""}],"dm":null,"sideGroup":null,"summary":"","reactions":[{"messageId":"","icon":"heart","from":""}],"bonds":[{"id":"","label":"Friendly","note":""}],"peers":[{"a":"","b":"","label":"Tense","note":""}],"unreachable":[],"reachable":[],"hiding":[]}
+kind is announcement, rumor, notice, or observation. 4 posts, each under 45 words. Monokuma gets one post per time skip, and that post is an announcement. If he has more to say, add it as comments on that same post, {"authorId":"monokuma","text":""}, not as another post. 4 to 8 class-chat texts from living students. One sentence per text, under 25 words. The same student may send two or three texts in a row. They text like high school classmates: contractions and a direct reply. No riddles, aphorisms, talent analogies, one-line speeches, or a catchphrase a student has already used. Do not paraphrase a student's earlier text, and do not reuse a long word they already used. Each new text brings a new detail. summary under 120 words. reactions tap existing class-chat ids in brackets, never from ${world.first} and never from the message's author. bonds: only students whose relationship with ${world.first} changed. peers: only other students' private relationships with each other. label one of Stranger, Acquaintance, Friendly, Close, Tense, Suspicious, Grieving. note under 30 words. Never mention a label in the texts.`
   const nextMinute = clockAfterPass(state.minute, state.day, beat.day, beat.phase, state.pass + 1)
   const locations = phaseLocations(state, world, beat.day, beat.phase, deathsAfter)
   const user = `${worldBlock(state, world)}
@@ -750,7 +1200,7 @@ Recent class chat:
 ${transcript(state.threads.find((thread) => thread.id === "main")?.recent || [], world)}
 ${world.continuity}
 
-Author ids and speaker ids must match the roster or monokuma. timeLabel should be "${label}".${searching(state, world) && beat.phase !== "investigation" ? "\nThe victim is dead, but fewer than three people have found the body. Do not write a body-discovery announcement, and do not start the investigation or the trial. A student who personally found the body may say so once." : ""}`
+Author ids and speaker ids must match the roster or monokuma. timeLabel should be "${label}".${!motivePassed(beat.chapter, beat.day, beat.phase, world) ? "\nThe motive has not been announced. Nobody is dead or missing. Do not write a body, a death, or a disappearance. Monokuma does not hint at who will die or how." : !murderReached(beat.chapter, beat.day, beat.phase, world, state.scenario) ? "\nThe motive was announced. The killing has not happened. Nobody is dead or missing. Do not write a body. Monokuma does not name a victim or a method." : !["discovery", "investigation", "trial", "execution"].includes(beat.phase) ? "\nThe victim is dead, but there has been no official announcement. Monokuma does not name who died, where, or how. A student who personally found the body may say so." : ""}${beat.chapter === 1 && beat.day === 1 ? `\nThis beat is still day 1. The class-chat messages are one conversation: at least two texts are a student answering another student. Set dm to a private text for ${world.first} from a living student who has not texted them yet${state.threads.some((thread) => thread.kind === "dm") ? ` (already texted: ${state.threads.filter((thread) => thread.kind === "dm").flatMap((thread) => thread.memberIds).filter((id) => id !== world.playerId).join(", ") || "nobody"})` : ""}. The dm lets ${world.first} get to know that student. No death, no motive, and no body.` : ""}${searching(state, world) && beat.phase !== "investigation" ? "\nThe victim is dead, but fewer than three people have found the body. Do not write a body-discovery announcement, and do not start the investigation or the trial. A student who personally found the body may say so once." : ""}${beat.phase === "motive" ? "\nMonokuma's one announcement is the motive, said by him. He states the threat, the offer, or the exposure. He does not say that a motive was announced, and the post does not begin with \"Monokuma announced.\"" : ""}${beat.phase === "investigation" && state.phase !== "investigation" ? "\nMonokuma's announcement says only that a body was discovered and the investigation has begun. It does not name who died or the room. A student who found the body says so in a post, the class chat, or a private message, and may name who and where, unless staying silent matters to the plot." : ""}`
   const parsed = await geminiJson(system, user, 12000)
   const anchored = applyBeatAnchors(state, beat, parsed, state.deaths, label, world)
   const finderLines = [
@@ -759,13 +1209,50 @@ Author ids and speaker ids must match the roster or monokuma. timeLabel should b
     ...anchored.newThreads.flatMap((thread) => thread.messages.map((message) => ({ id: message.speakerId, text: message.text }))),
   ]
   let finders = collectFinders(state, world, finderLines)
-  const bodyHere = Boolean(state.scenario && deathsAfter.includes(state.scenario.victimId) && samePlace(state.place, state.scenario.bodyPlace))
+  const bodyHere = Boolean(state.scenario && murderReached(beat.chapter, beat.day, beat.phase, world, state.scenario) && deathsAfter.includes(state.scenario.victimId) && samePlace(state.place, state.scenario.bodyPlace))
   if (bodyHere && !finders.includes(world.playerId)) finders = [...finders, world.playerId]
   const seenBody = bodyHere && !state.bodyFinders.includes(world.playerId) ? state.place : ""
-  if (searching({ ...state, deaths: deathsAfter }, world) && finders.length >= 3 && beat.phase !== "investigation") {
-    return { ...openInvestigation({ ...state, deaths: deathsAfter }, world, finders), locations, seenBody, ...(revised ? { scenario: revised } : {}) }
+  const missingNames = state.unavailable.map((id) => personFrom(world, id)?.name || "").filter((name) => name.length > 2)
+  const quietMessages = dropRepeated(dropPresentClaims(anchored.messages, missingNames), state.priorLines)
+  const quietThreads = anchored.newThreads.flatMap((thread) => {
+    const kept = dropRepeated(dropPresentClaims(thread.messages, missingNames), state.priorLines)
+    if (thread.id !== "trial-chat") return kept.length ? [{ ...thread, messages: kept }] : []
+    const opening = thread.messages.find((message) => message.speakerId === "monokuma" && /trial|vote|bolt|notes|locked/i.test(message.text)) || {
+      speakerId: "monokuma",
+      text: trialOpening(world.trialLine),
+    }
+    const messages = kept.some((message) => message.text.trim()) ? kept : [opening]
+    return [{ ...thread, messages }]
+  })
+  const announcementLines = [
+    ...anchored.posts.map((post) => ({ id: post.authorId, text: post.body })),
+    ...quietMessages.map((message) => ({ id: message.speakerId, text: message.text })),
+    ...quietThreads.flatMap((thread) => thread.messages.map((message) => ({ id: message.speakerId, text: message.text }))),
+  ]
+  const discoveryDue = beat.phase === "discovery" && state.phase !== "investigation" && state.phase !== "trial" && state.phase !== "execution"
+  if (state.scenario && murderReached(beat.chapter, beat.day, beat.phase, world, state.scenario) && (discoveryDue || monokumaAnnounced(announcementLines)) && beat.phase !== "investigation" && beat.phase !== "trial" && beat.phase !== "execution") {
+    const deaths = [...new Set([...deathsAfter, state.scenario.victimId])]
+    const carried = { ...state, deaths }
+    const opened = await openInvestigation(carried, world, finders, announcementLines)
+    const record = asRecord(parsed)
+    return {
+      ...opened,
+      deaths,
+      locations,
+      seenBody,
+      unavailable: nextUnavailable(state.unavailable, record?.unreachable, record?.reachable, world, deaths, announcementLines.map((line) => line.text), motivePassed(beat.chapter, beat.day, beat.phase, world)),
+      hiding: nextHiding(state.hiding, record?.hiding, world, deaths),
+      ...(revised ? { scenario: revised } : {}),
+    }
   }
-  let posts = anchored.posts
+  if (searching({ ...state, deaths: deathsAfter }, world) && finders.length >= 3 && beat.phase !== "investigation") {
+    const opened = await openInvestigation({ ...state, deaths: deathsAfter }, world, finders, finderLines)
+    return { ...opened, locations, seenBody, ...(revised ? { scenario: revised } : {}) }
+  }
+  let posts = dropRepeated(
+    anchored.posts.map((post) => ({ speakerId: post.authorId, text: post.body, post })),
+    state.priorLines,
+  ).map((item) => item.post)
   if ((searching(state, world) || bodyHere) && finders.length < 3) {
     posts = posts.filter((post) => !(post.authorId === "monokuma" && /body discovery|found dead|a body has been|been discovered/i.test(post.body)))
   }
@@ -773,19 +1260,46 @@ Author ids and speaker ids must match the roster or monokuma. timeLabel should b
     posts = posts.filter((post) => !(/body discovery|found dead|been discovered|\ba body\b/i.test(post.body) && samePlace(post.body, state.place)))
   }
   if (beat.phase === "motive") {
-    const motive = (beat.fallbackPost?.body || beat.publicFact).slice(0, 320)
-    if (motive && !posts.some((post) => post.authorId === "monokuma" && /motive/i.test(post.body))) {
-      posts = [{ authorId: "monokuma", timeLabel: label, body: motive, kind: "announcement" }, ...posts]
-    }
+    const fallback = spokenMotive((beat.fallbackPost?.body || beat.publicFact || "").slice(0, 320))
+    posts = posts.map((post) => (post.authorId === "monokuma"
+      ? { ...post, body: spokenMotive(post.body), comments: post.comments?.map((comment) => (comment.authorId === "monokuma" ? { ...comment, text: spokenMotive(comment.text) } : comment)) }
+      : post))
+    const speaks = posts.some((post) => post.authorId === "monokuma" && post.body.trim())
+    if (!speaks && fallback) posts = [{ authorId: "monokuma", timeLabel: label, body: fallback, kind: "announcement" }, ...posts]
   }
-  if (state.scenario && beat.phase === "investigation" && state.phase !== "investigation") {
-    const discovery = world.beats?.find((item) => item.phase === "discovery")
-    if (discovery?.fallbackPost && !posts.some((post) => post.body === discovery.fallbackPost?.body)) {
-      posts = [{ ...discovery.fallbackPost, timeLabel: label }, ...posts]
-    }
+  const openingDiscovery = Boolean(state.scenario && beat.phase === "investigation" && state.phase !== "investigation")
+  let messages = beat.phase === "motive" ? quietMessages.map((message) => (message.speakerId === "monokuma" ? { ...message, text: spokenMotive(message.text) } : message)) : quietMessages
+  let threadsOut = beat.phase === "motive"
+    ? quietThreads.map((thread) => ({ ...thread, messages: thread.messages.map((message) => (message.speakerId === "monokuma" ? { ...message, text: spokenMotive(message.text) } : message)) }))
+    : quietThreads
+  const publicDeath = ["discovery", "investigation", "trial", "execution"].includes(beat.phase)
+  posts = foldBear(posts)
+  if (!publicDeath) {
+    posts = posts.flatMap((post) => {
+      if (post.authorId !== "monokuma") return [post]
+      if (monokumaSpoils(post.body, world, state)) return []
+      const comments = (post.comments || []).filter((comment) => !monokumaSpoils(comment.text, world, state))
+      return [{ ...post, ...(comments.length ? { comments } : { comments: undefined }) }]
+    })
+    messages = messages.filter((message) => message.speakerId !== "monokuma" || !monokumaSpoils(message.text, world, state))
+    threadsOut = threadsOut.flatMap((thread) => {
+      const kept = thread.messages.filter((message) => message.speakerId !== "monokuma" || !monokumaSpoils(message.text, world, state))
+      return kept.length ? [{ ...thread, messages: kept }] : []
+    })
   }
+  if (openingDiscovery) {
+    const carried = { ...state, deaths: deathsAfter }
+    posts = posts.filter((post) => post.authorId !== "monokuma" || !leaksBody(post.body, world, carried))
+    if (!posts.some((post) => post.body === BODY_NOTICE)) posts = [noticePost(label), ...posts]
+    const said = new Set(finderLines.filter((line) => sawBody(line.text, personFrom(world, state.scenario?.victimId || "")?.name || "", state.scenario?.bodyPlace || "")).map((line) => line.id))
+    const placed: Placed = { messages: [...messages], newThreads: [...threadsOut] }
+    await finderAccounts(carried, world, finders, said, label, posts, placed)
+    messages = placed.messages
+    threadsOut = placed.newThreads
+  }
+  posts = foldBear(posts)
   const record = asRecord(parsed)
-  const casebook = appendCasebook(state.casebook, beat.publicFact)
+  const casebook = openingDiscovery ? publicDiscovery(state.casebook) : appendCasebook(state.casebook, beat.publicFact)
   const alive = world.people.filter((person) => person.id !== world.playerId && !state.deaths.includes(person.id)).map((person) => person.id)
   const ballots = world.ballot.filter((vote) => alive.includes(vote.from) && alive.includes(vote.choice))
   const poll = state.phase === "trial" && beat.phase === "execution" && beat.chapter === 1 && ballots.length
@@ -794,9 +1308,9 @@ Author ids and speaker ids must match the roster or monokuma. timeLabel should b
   let timeline = ""
   try {
     const sources = [
-      ...anchored.posts.map((post) => `Feed, ${post.authorId}: ${post.body}`),
-      ...anchored.messages.map((message) => `Message, ${message.speakerId}: ${message.text}`),
-      ...anchored.newThreads.flatMap((thread) => thread.messages.map((message) => `${thread.title}, ${message.speakerId}: ${message.text}`)),
+      ...posts.map((post) => `Feed, ${post.authorId}: ${post.body}`),
+      ...messages.map((message) => `Message, ${message.speakerId}: ${message.text}`),
+      ...threadsOut.flatMap((thread) => thread.messages.map((message) => `${thread.title}, ${message.speakerId}: ${message.text}`)),
     ].join("\n")
     const notes = await summarizeSlots([{ label, sources }])
     timeline = notes[0]?.text || ""
@@ -816,23 +1330,27 @@ Author ids and speaker ids must match the roster or monokuma. timeLabel should b
     reactions: readReactions(record?.reactions, state.threads.find((thread) => thread.id === "main")?.recent || [], allowedSpeakers(state.threads.find((thread) => thread.id === "main") || state.threads[0], deathsAfter, world), world),
     casebook,
     posts,
-    messages: anchored.messages,
-    newThreads: anchored.newThreads,
+    messages,
+    newThreads: threadsOut,
     poll,
     finders,
     locations,
     seenBody,
+    bodyAnnouncement: openingDiscovery,
+    unavailable: nextUnavailable(state.unavailable, record?.unreachable, record?.reachable, world, deathsAfter, [...posts.map((post) => post.body), ...messages.map((message) => message.text)], motivePassed(beat.chapter, beat.day, beat.phase, world)),
+    hiding: nextHiding(state.hiding, record?.hiding, world, deathsAfter),
     ...(revised ? { scenario: revised } : {}),
   }
 }
 
 async function runOutreach(state: WireState) {
   const world = worldFor(state.scenario)
+  state = guardState(state, world)
   const gap = (state.minute - state.outreachMinute + 1440) % 1440
   if (gap < 40) return { accepted: false, messages: [], newThreads: [] }
-  const allowed = allowedSpeakers(state.threads.find((thread) => thread.id === "main") || state.threads[0], state.deaths, world)
+  const allowed = allowedSpeakers(state.threads.find((thread) => thread.id === "main") || state.threads[0], state.deaths, world, [], state.unavailable)
   const locations = Object.keys(state.locations).length ? state.locations : phaseLocations(state, world, state.day, state.phase, state.deaths)
-  const company = world.people.filter((person) => person.id !== world.playerId && !state.deaths.includes(person.id) && samePlace(locations[person.id] || "", state.place))
+  const company = world.people.filter((person) => person.id !== world.playerId && !state.deaths.includes(person.id) && !state.unavailable.includes(person.id) && samePlace(locations[person.id] || "", state.place))
   const system = `You decide whether a Hope's Peak student texts ${world.playerName} on their own, or pulls ${world.objectPronoun} into a small group. Original cast only. Do not quote published games.
 Return {"dm":null,"sideGroup":null} when nothing would happen.
 If someone is in the same room as ${world.first}, they usually start a conversation: a dm from one of them, or a sideGroup of the people in that room. If nobody shares the room, write a dm only when a student elsewhere has something that cannot wait. Never both. Never write ${world.first}'s reply. One sentence under 25 words. Do not name a room unless the speaker says where they are. No poems, no riddles.
@@ -876,7 +1394,7 @@ async function summarizeSlots(slots: { label: string; sources: string }[]): Prom
   const system = `You write timeline notes for one student's handbook at Hope's Peak Academy. Each note summarizes one time slot and nothing else.
 Return JSON only: {"notes":[{"label":"","text":""}]}
 Use the same label text you were given. text is one or two sentences, under 45 words, past tense. No quotation marks, no dialogue, and no copied sentence from the sources.
-Include only events the sources state already happened. A question, a rumor, a guess, or a plan is not an event. Do not add a death, a missing person, a motive, a trial, or a culprit unless the sources say that event occurred.`
+Include only events the sources state already happened. A question, a rumor, a guess, or a plan is not an event. Do not add a death, a missing person, a motive, a trial, or a culprit unless the sources say that event occurred. When Monokuma gives a motive, write the terms he told the class. Do not write that he announced a motive.`
   const user = clean.map((slot, index) => `Slot ${index + 1} label: ${slot.label}\n${slot.sources}`).join("\n\n")
   const parsed = await geminiJson(system, user, 1400)
   const notes = Array.isArray(asRecord(parsed)?.notes) ? (asRecord(parsed)?.notes as unknown[]) : []
@@ -986,7 +1504,7 @@ export async function handleApi(
       send(res, 200, await runAction(state, clip(record?.text, 280)))
       return
     }
-    send(res, 200, await runPass(state))
+    send(res, 200, await runPass(state, record?.force === true))
   } catch (error) {
     send(res, 502, { error: publicError(error) })
   }

@@ -100,7 +100,9 @@ export function personFrom(world: World, id: string): Person | undefined {
 
 function nextLife(day: number, phase: Beat["phase"]): { day: number; phase: Beat["phase"] } {
   if (phase === "morning") return { day, phase: "free" }
-  if (phase === "free" || phase === "motive") return { day, phase: "night" }
+  if (phase === "free") return { day, phase: "afternoon" }
+  if (phase === "afternoon") return { day, phase: "evening" }
+  if (phase === "evening" || phase === "motive") return { day, phase: "night" }
   return { day: day + 1, phase: "morning" }
 }
 
@@ -115,8 +117,10 @@ export function beatAfter(world: World, chapter: number, day: number, phase: Bea
   const next = index >= 0 ? beats[index + 1] : undefined
   const afterMurder = murderIndex >= 0 && index >= murderIndex
   if (afterMurder && foundBodies >= 3 && investigation && index < investigationIndex) return investigation
-  if (afterMurder && foundBodies < 3 && next && (next.phase === "discovery" || next.phase === "investigation" || next.phase === "trial")) {
+  const discoveryDay = beats.find((beat) => beat.chapter === 1 && beat.phase === "discovery")?.day ?? 4
+  if (afterMurder && foundBodies < 3 && phase !== "discovery" && phase !== "investigation" && phase !== "trial" && phase !== "execution" && next && (next.phase === "investigation" || next.phase === "trial")) {
     const life = nextLife(day, phase)
+    if (life.day > discoveryDay) return beats.find((beat) => beat.chapter === 1 && beat.phase === "discovery") || next
     const hold = beats[index] || beats[murderIndex]
     return {
       ...hold,

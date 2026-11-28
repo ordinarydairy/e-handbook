@@ -184,7 +184,6 @@ function isCapacity(message: string): boolean {
 const ALIAS_OF: Record<string, string> = {
   "gemini-flash-latest": "gemini-3.8-flash",
   "gemini-3.7-flash": "gemini-3.8-flash",
-  "gemini-3.5-flash": "gemini-3.6-flash",
 }
 
 const RETIRED = new Set([
@@ -197,7 +196,14 @@ const RETIRED = new Set([
 ])
 
 // Distinct free text models. Generous pools first. The 20-request Flash models stay last.
-const GENEROUS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview"]
+const GENEROUS = [
+  "gemini-3.5-flash-lite",
+  "gemini-3.1-flash-lite",
+  "gemini-3.1-flash-lite-preview",
+  "gemini-flash-lite-latest",
+  "gemini-3-flash-preview",
+  "gemini-3.5-flash",
+]
 const SCARCE = ["gemini-3.6-flash", "gemini-3.8-flash", "gemini-4-hydrogen"]
 const SCARCE_SET = new Set(SCARCE)
 const FREE_MODELS = [...GENEROUS, ...SCARCE]
@@ -354,6 +360,8 @@ async function once(model: string, key: string, system: string, user: string, ma
       })
     } catch (error) {
       const aborted = error instanceof Error && error.name === "TimeoutError"
+      const cause = error instanceof Error && error.cause && typeof error.cause === "object" && "code" in error.cause ? String(error.cause.code) : ""
+      if (cause) console.error(`gemini reach ${model}: ${cause}`)
       throw new Error(aborted ? "The model timed out." : "The dev server could not reach Gemini.")
     }
     return response
@@ -444,7 +452,7 @@ export async function geminiText(system: string, user: string, maxTokens: number
         sawDaily = true
         continue
       }
-      if (isMissingModel(last)) {
+      if (isMissingModel(last) || /not available on the free tier|only available to paid|billing account/i.test(last)) {
         park(name, 24 * 60 * 60 * 1000, "missing")
         if (named && named !== name) park(named, 24 * 60 * 60 * 1000, "missing")
         continue
@@ -461,7 +469,7 @@ export async function geminiText(system: string, user: string, maxTokens: number
         sawDemand = true
         continue
       }
-      if (last === "The model returned an empty reply.") {
+      if (last === "The model returned an empty reply." || last === "The dev server could not reach Gemini.") {
         park(name, 20_000, "brief")
         sawDemand = true
         continue
@@ -469,13 +477,11 @@ export async function geminiText(system: string, user: string, maxTokens: number
       throw new Error(last)
     }
   }
-    if (pass === 0 && sawDemand) {
-      const wait = soonestDemandWait(Date.now())
-      if (wait > 0 && wait <= 25_000) {
-        await new Promise((resolve) => setTimeout(resolve, wait + 300))
-        used.clear()
-        continue
-      }
+    const wait = soonestDemandWait(Date.now())
+    if (pass === 0 && wait > 0 && wait <= 25_000) {
+      await new Promise((resolve) => setTimeout(resolve, wait + 300))
+      used.clear()
+      continue
     }
     break
   }
