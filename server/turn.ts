@@ -1,6 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http"
 import { textBubbles } from "../src/bubbles"
-import { PLAYER_ID, personById } from "../src/people"
 import { asMood, clockAfterPass, formatClock, isPhase, slotLabel, type Bond, type PeerBond, type Phase, type PostKind, type ThreadKind } from "../src/types"
 import { geminiJson, isBusyError, isQuotaError, keyStatus, saveApiSettings } from "./gemini"
 import { type Beat, type BondNote } from "./plot"
@@ -53,9 +52,6 @@ type WireState = {
 const KINDS = new Set<PostKind>(["announcement", "rumor", "notice", "observation"])
 const BOND_LABELS = new Set(["Stranger", "Acquaintance", "Friendly", "Close", "Tense", "Suspicious", "Grieving"])
 const REACTION_ICONS = new Set(["heart", "thumbs-up", "thumbs-down", "question", "face-laugh"])
-const PLAYER = personById(PLAYER_ID)
-const FIRST = PLAYER?.name.split(" ")[0] || "Suzu"
-
 function send(res: ServerResponse, status: number, body: unknown) {
   res.statusCode = status
   res.setHeader("Content-Type", "application/json")
@@ -74,8 +70,8 @@ function cleanLine(value: unknown, max: number, world?: World): string {
   const text = clip(value, max).replace(/^["“”']+|["“”']+$/g, "").trim()
   if (!text) return ""
   if (/as an ai|language model|i am an ai|i'm an ai/i.test(text)) return ""
-  const names = world ? world.people.map((person) => person.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") : `${FIRST}|${PLAYER?.name || "Suzu Kanda"}`
-  if (new RegExp(`^(${names}|rowan(\\s+vale)?)\\s*:`, "i").test(text)) return ""
+  const names = world?.people.map((person) => person.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") || ""
+  if (names && new RegExp(`^(${names}|rowan(\\s+vale)?)\\s*:`, "i").test(text)) return ""
   return text
 }
 
@@ -99,13 +95,12 @@ function readState(value: unknown): WireState | null {
   if (!record || typeof record.day !== "number") return null
   const phase = record.phase
   if (!isPhase(phase)) return null
-  let scenario: Scenario | null = null
-  if (record.scenario) {
-    try {
-      scenario = buildScenario(record.scenario)
-    } catch {
-      return null
-    }
+  if (!record.scenario) return null
+  let scenario: Scenario
+  try {
+    scenario = buildScenario(record.scenario)
+  } catch {
+    return null
   }
   const world = worldFor(scenario)
   const deaths = Array.isArray(record.deaths) ? record.deaths.filter((id): id is string => typeof id === "string" && world.known.has(id)) : []
@@ -910,8 +905,13 @@ function mergeBonds(existing: Bond[], incoming: unknown, scripted: BondNote[] | 
   return world.people.filter((person) => person.id !== world.playerId).map((person) => map.get(person.id) || { id: person.id, label: "Stranger", note: "You have not spoken with them yet." })
 }
 
+function requireWorld(state: WireState): World {
+  if (!state.scenario) throw new Error("There is no class yet.")
+  return worldFor(state.scenario)
+}
+
 async function runChat(state: WireState, threadId: string, text: string) {
-  const world = worldFor(state.scenario)
+  const world = requireWorld(state)
   state = guardState(state, world)
   const thread = state.threads.find((item) => item.id === threadId)
   const playerText = cleanLine(text, 1200, world)
@@ -1128,7 +1128,7 @@ function applyBeatAnchors(state: WireState, beat: Beat, parsed: unknown, deaths:
 }
 
 async function runAction(state: WireState, text: string) {
-  const world = worldFor(state.scenario)
+  const world = requireWorld(state)
   state = guardState(state, world)
   const clean = clip(text, 280)
   if (!clean) throw new Error("Write what you do first.")
@@ -1169,12 +1169,13 @@ async function takenPlot(state: WireState, event: string) {
 }
 
 async function runPass(state: WireState, force = false) {
+  if (!state.scenario) throw new Error("There is no class yet.")
   if (!force && state.phase === "investigation" && missingClues(worldFor(state.scenario).clues, state.foundClues).length) {
     throw new Error("You are not ready to move on.")
   }
   const revised = await maybeRevisePlot(state, `Time is about to pass. Recent actions:\n${state.actions.join("\n") || "none"}`)
   if (revised) state = { ...state, scenario: revised }
-  const world = worldFor(state.scenario)
+  const world = requireWorld(state)
   state = guardState(state, world)
   const foundBodies = state.scenario && state.deaths.includes(state.scenario.victimId) ? state.bodyFinders.length : 0
   const beat = beatAfter(world, state.chapter, state.day, state.phase, state.deaths, foundBodies)
@@ -1344,7 +1345,7 @@ Author ids and speaker ids must match the roster or monokuma. timeLabel should b
 }
 
 async function runOutreach(state: WireState) {
-  const world = worldFor(state.scenario)
+  const world = requireWorld(state)
   state = guardState(state, world)
   const gap = (state.minute - state.outreachMinute + 1440) % 1440
   if (gap < 40) return { accepted: false, messages: [], newThreads: [] }

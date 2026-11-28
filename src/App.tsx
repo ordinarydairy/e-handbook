@@ -4,8 +4,7 @@ import { checkKey, outreach, passTime, requestScenario, resolveAction, saveApiSe
 import { AcademyMap } from "./AcademyMap"
 import { Avatar, Icon } from "./Avatar"
 import { currentClues, installClues } from "./clues"
-import { bondFor, installCast, personById, PLAYER_ID, PLAYER_NOTE, roster } from "./people"
-import { introScript, openingFeed, seedState } from "./seed"
+import { bondFor, installCast, personById, PLAYER_ID, roster } from "./people"
 import { nextPlace } from "./places"
 import { revealFor, scenarioClues, scenarioPeople, scenarioState } from "./scenario"
 import { asMood, clockAfterPass, formatClock, isPhase, minuteFromLabel, moodFor, phaseTitle, placeFor, shortSlot, slotLabel, type Bond, type GameState, type Message, type NotebookEntry, type Phase, type ReactionMark, type ReplyRef, type SavedItem, type SavedQuote, type Thread } from "./types"
@@ -225,24 +224,46 @@ const CANNED_REPLIES = new Set([
   "thanks for posting it. I was going to ask.",
 ])
 
+function waitingGame(): GameState {
+  return {
+    chapter: 1,
+    day: 1,
+    phase: "morning",
+    pass: 0,
+    summary: "",
+    bonds: [],
+    peers: [],
+    readCounts: {},
+    playedIntro: true,
+    minute: 7 * 60 + 12,
+    place: "Hope's Peak Academy",
+    status: "Wary",
+    outreachMinute: 7 * 60 + 12,
+    casebook: "",
+    deaths: [],
+    posts: [],
+    threads: [{ id: "main", kind: "main", title: "Class Chat", memberIds: [], messages: [] }],
+    activeThreadId: "main",
+    saved: [],
+    notebook: [],
+    actionForPass: 0,
+    foundClues: [],
+  }
+}
+
 function loadGame(): GameState {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
-    if (!raw) return seedState()
+    if (!raw) return waitingGame()
     const parsed = JSON.parse(raw) as GameState
-    if (!parsed.threads?.some((thread) => thread.id === "main") || typeof parsed.chapter !== "number" || !Array.isArray(parsed.bonds)) {
-      installCast(null)
-      installClues(null)
-      return seedState()
-    }
     const scenario = parsed.scenario
-    if (scenario) {
-      installCast(scenarioPeople(scenario), scenario.playerId)
-      installClues(scenarioClues(scenario))
-    } else {
+    if (!scenario?.students?.length || !parsed.threads?.some((thread) => thread.id === "main") || typeof parsed.chapter !== "number" || !Array.isArray(parsed.bonds)) {
       installCast(null)
       installClues(null)
+      return waitingGame()
     }
+    installCast(scenarioPeople(scenario), scenario.playerId)
+    installClues(scenarioClues(scenario))
     const withFeed: GameState = {
       ...parsed,
       saved: Array.isArray(parsed.saved) ? parsed.saved : [],
@@ -264,14 +285,11 @@ function loadGame(): GameState {
       readCounts: parsed.readCounts && typeof parsed.readCounts === "object" ? parsed.readCounts : {},
       playedIntro: parsed.playedIntro === true,
       ...wakeFields(parsed),
-      posts: parsed.posts.map((post) => {
-        const starter = openingFeed(post.id)
-        return {
-          ...post,
-          likes: Array.isArray(post.likes) ? post.likes : starter?.likes || [],
-          comments: (Array.isArray(post.comments) ? post.comments : starter?.comments || []).filter((comment) => !CANNED_REPLIES.has(comment.text)),
-        }
-      }),
+      posts: parsed.posts.map((post) => ({
+        ...post,
+        likes: Array.isArray(post.likes) ? post.likes : [],
+        comments: (Array.isArray(post.comments) ? post.comments : []).filter((comment) => !CANNED_REPLIES.has(comment.text)),
+      })),
     }
     return ensureTrialChat({
       ...withFeed,
@@ -293,7 +311,7 @@ function loadGame(): GameState {
       })),
     })
   } catch {
-    return seedState()
+    return waitingGame()
   }
 }
 
@@ -785,14 +803,12 @@ export function App() {
       })),
     )
   }, [game.scenario, game.threads])
+  const scenarioBoot = useRef(false)
   useEffect(() => {
-    const handle = window.setTimeout(() => {
-      if (gameRef.current.playedIntro) return
-      setGame((current) => (current.playedIntro ? current : { ...current, playedIntro: true }))
-      enqueue(introScript())
-    }, 0)
-    return () => window.clearTimeout(handle)
-  }, [])
+    if (game.scenario || scenarioBoot.current || keyInfo?.hasKey !== true) return
+    scenarioBoot.current = true
+    void writeScenario()
+  }, [game.scenario, keyInfo])
   useEffect(() => {
     void checkKey().then((result) => {
       setKeyInfo(result)
@@ -891,12 +907,24 @@ export function App() {
     setPane("list")
   }
 
-  function replayScenario() {
-    installCast(null)
-    installClues(null)
+  function beginScenario(scenario: ReturnType<typeof scenarioState>["scenario"]) {
+    if (!scenario) return
+    installCast(scenarioPeople(scenario), scenario.playerId)
+    installClues(scenarioClues(scenario))
     clearRun()
-    setGame({ ...seedState(), playedIntro: true })
-    enqueue(introScript())
+    const opening = scenario.intro.flatMap((item) =>
+      textBubbles(item.text).map((part) => ({
+        threadId: "main",
+        message: { id: nid(), speakerId: item.speakerId, text: part, atLabel: "Ch 1 · Day 1 · Morning", minute: 7 * 60 + 10 },
+      })),
+    )
+    setGame(scenarioState(scenario))
+    watchIncoming(opening, "main")
+    enqueue(opening)
+  }
+
+  function replayScenario() {
+    beginScenario(gameRef.current.scenario)
   }
 
   async function writeScenario() {
@@ -904,23 +932,11 @@ export function App() {
     setBusy("scenario")
     setError(null)
     try {
-      const scenario = await requestScenario()
-      installCast(scenarioPeople(scenario), scenario.playerId)
-      installClues(scenarioClues(scenario))
-      clearRun()
-      const opening = scenario.intro.flatMap((item) =>
-        textBubbles(item.text).map((part) => ({
-          threadId: "main",
-          message: { id: nid(), speakerId: item.speakerId, text: part, atLabel: "Ch 1 · Day 1 · Morning", minute: 7 * 60 + 10 },
-        })),
-      )
-      setGame(scenarioState(scenario))
-      watchIncoming(opening, "main")
-      enqueue(opening)
+      beginScenario(await requestScenario())
     } catch (scenarioError) {
       setError(scenarioError instanceof Error ? scenarioError.message : "Gemini could not write a new class.")
       setResetOpen(false)
-    }     finally {
+    } finally {
       setBusy(null)
     }
   }
@@ -1019,7 +1035,7 @@ export function App() {
       return withMine
     })
     const quotedName = quote ? personById(quote.speakerId)?.name || "someone" : ""
-    const me = personById(PLAYER_ID)?.name.split(" ")[0] || "Suzu"
+    const me = personById(PLAYER_ID)?.name.split(" ")[0] || "You"
     const outbound = saved
       ? `${me} forwarded a saved ${saved.kind} by ${saved.title}. She did not write the saved words. Everyone who replies must acknowledge that she sent something she saved. Saved text: "${saved.text.replace(/\s+/g, " ").slice(0, 280)}".${clean ? ` Her note: ${clean}` : " She added no note."}`
       : quote
@@ -1395,6 +1411,39 @@ export function App() {
 
   return (
     <div className="frame" data-theme={trialTheme ? "trial" : "handbook"} data-chat={!wide && tab === "chats" && pane === "thread" ? "open" : "closed"}>
+      {!game.scenario && (
+        <div className="ceremony" role="dialog" aria-modal="true" aria-labelledby="fresh-title">
+          <p className="kicker">Student Handbook</p>
+          <h2 id="fresh-title">{busy === "scenario" ? "Writing a new class…" : "A new class"}</h2>
+          <p>Gemini writes the students, the case, and the first morning from scratch.</p>
+          {error && <p>{error}</p>}
+          {keyInfo?.hasKey === false && (
+            <form className="settings" onSubmit={onSaveSettings}>
+              <label>
+                Gemini API key
+                <input
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={apiKeyDraft}
+                  placeholder="Paste a Gemini API key"
+                  onChange={(event) => setApiKeyDraft(event.target.value)}
+                />
+              </label>
+              {settingsNote && <p className="settings-note">{settingsNote}</p>}
+              <button type="submit" className="pass" disabled={savingSettings || !apiKeyDraft.trim()}>
+                {savingSettings ? "Saving…" : "Save key"}
+              </button>
+            </form>
+          )}
+          {keyInfo?.hasKey && (
+            <button type="button" className="pass" disabled={busy !== null} onClick={() => void writeScenario()}>
+              {busy === "scenario" ? "Writing a new class…" : "Write a class"}
+            </button>
+          )}
+          {keyInfo === null && <p>Checking the key…</p>}
+        </div>
+      )}
       {bearToast && (
         <div className="bear-toast" role="status">
           <Avatar icon="paw" color="#ff4d8d" size="sm" />
@@ -2101,7 +2150,7 @@ export function App() {
                 </div>
                 <div>
                   <dt>Private note</dt>
-                  <dd>{game.scenario?.playerNote || PLAYER_NOTE}</dd>
+                  <dd>{game.scenario?.playerNote || "Nothing written down yet."}</dd>
                 </div>
               </dl>
             </article>

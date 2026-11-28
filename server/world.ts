@@ -1,8 +1,8 @@
-import { clueTest, INVESTIGATION_CLUES, type Clue } from "../src/clues"
-import { HOST, PEOPLE, PLAYER_ID, personById } from "../src/people"
+import { clueTest, type Clue } from "../src/clues"
+import { HOST } from "../src/people"
 import type { Scenario } from "../src/scenario"
 import type { Person } from "../src/types"
-import { CHAPTER_ONE_BALLOT, VOICES, continuityNote, nextBeat, type Beat, type Voice } from "./plot"
+import { nextBeat, type Beat, type Voice } from "./plot"
 
 export type World = {
   people: Person[]
@@ -29,24 +29,7 @@ function grammar(pronouns: string): Pick<World, "subject" | "objectPronoun" | "p
   return { subject: "she", objectPronoun: "her", possessive: "her", subjectCap: "She", possessiveCap: "Her" }
 }
 
-export function worldFor(scenario: Scenario | null | undefined): World {
-  if (!scenario) {
-    const player = personById(PLAYER_ID)
-    return {
-      people: PEOPLE,
-      playerId: PLAYER_ID,
-      playerName: player?.name || "Suzu Kanda",
-      first: player?.name.split(" ")[0] || "Suzu",
-      ...grammar(player?.pronouns || "she/her"),
-      known: new Set([...PEOPLE.map((person) => person.id), "monokuma"]),
-      voices: VOICES,
-      clues: INVESTIGATION_CLUES,
-      ballot: CHAPTER_ONE_BALLOT,
-      continuity: continuityNote(),
-      trialLine: "Bolts are in. This chat is the trial. Use the notes you already took. The vote stays shut. Upupupu!",
-      beats: null,
-    }
-  }
+export function worldFor(scenario: Scenario): World {
   const people = scenario.students.map((student) => ({
     id: student.id,
     name: student.name,
