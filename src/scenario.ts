@@ -476,10 +476,16 @@ export function buildScenario(value: unknown): Scenario {
   ]
   const bodyPlace = text(root.bodyPlace, 40)
   if (bodyPlace.length < 3) throw new Error("The body needs a room.")
+  const player = cast.find((student) => student.id === playerId)
+  const hiddenNames = [victimId, killerId].flatMap((id) => {
+    const person = cast.find((student) => student.id === id)
+    if (!person) return []
+    return [person.name, person.name.split(" ")[0]]
+  })
   return {
     students: cast,
     playerId,
-    playerNote: text(root.playerNote, 220) || "You kept one private page in the handbook and have not shown it.",
+    playerNote: personalNote(player, text(root.playerNote, 220), hiddenNames, bodyPlace),
     victimId,
     killerId,
     herringA,
@@ -502,6 +508,44 @@ export function buildScenario(value: unknown): Scenario {
     ballot,
     beats,
   }
+}
+
+function caseSpoiler(value: string, names: string[], place: string): boolean {
+  const note = value.toLowerCase()
+  if (/murder|killed|killer|culprit|blackened|corpse|\bbody\b|motive|strangl|poison|stabbed|weapon|herring/.test(note)) return true
+  if (place.length > 3 && note.includes(place.toLowerCase())) return true
+  return names.some((name) => name.length > 2 && note.includes(name.toLowerCase()))
+}
+
+function asYours(secret: string, pronouns: string): string {
+  if (/^you\b/i.test(secret)) return secret
+  let line = secret.trim()
+  if (pronouns.startsWith("he")) line = line.replace(/^he\b/i, "You").replace(/\bhis\b/gi, "your").replace(/\bhim\b/gi, "you").replace(/\bhe\b/gi, "you")
+  else if (pronouns.startsWith("she")) line = line.replace(/^she\b/i, "You").replace(/\bhers\b/gi, "yours").replace(/\bher\b/gi, "your").replace(/\bshe\b/gi, "you")
+  else line = line.replace(/^they\b/i, "You").replace(/\btheir\b/gi, "your").replace(/\bthem\b/gi, "you").replace(/\bthey\b/gi, "you")
+  line = line.replace(/^You (\w+?)s\b/, (_all, verb: string) => `You ${verb}`)
+  line = line.replace(/^You is\b/, "You are")
+  return /^you\b/i.test(line) ? line : `You have not told the class this. ${line}`
+}
+
+function personalNote(player: ScenarioStudent | undefined, written: string, names: string[], place: string): string {
+  const secret = player?.secret.trim() || ""
+  if (secret && !caseSpoiler(secret, names, place)) return asYours(secret, player?.pronouns || "they/them")
+  const clean = written.trim()
+  if (clean && !caseSpoiler(clean, names, place)) return clean
+  const likes = player?.bio?.likes?.trim()
+  if (likes && likes !== "Quiet work" && !caseSpoiler(likes, names, place)) return `You like ${likes}, and you have not made a point of saying so.`
+  return "You still have a small habit you have not mentioned to the class."
+}
+
+export function shownPlayerNote(scenario: Scenario): string {
+  const player = scenario.students.find((student) => student.id === scenario.playerId)
+  const names = [scenario.victimId, scenario.killerId].flatMap((id) => {
+    const person = scenario.students.find((student) => student.id === id)
+    if (!person) return []
+    return [person.name, person.name.split(" ")[0]]
+  })
+  return personalNote(player, scenario.playerNote, names, scenario.bodyPlace)
 }
 
 export function storyIndex(chapter: number, day: number, phase: Phase): number {

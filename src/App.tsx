@@ -1,12 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import { textBubbles } from "./bubbles"
-import { checkKey, outreach, passTime, requestScenario, resolveAction, saveApiSettings, sendChat, summarizeTimeline, type ChatResponse, type KeyStatus, type PassResponse, type WireMessage, type WireReaction, type WireThread } from "./api"
+import { checkKey, commentOnPost, outreach, passTime, requestScenario, resolveAction, saveApiSettings, sendChat, summarizeTimeline, type ChatResponse, type KeyStatus, type PassResponse, type WireMessage, type WireReaction, type WireThread } from "./api"
 import { AcademyMap } from "./AcademyMap"
 import { Avatar, Icon } from "./Avatar"
 import { currentClues, installClues } from "./clues"
 import { bondFor, installCast, personById, PLAYER_ID, roster } from "./people"
 import { nextPlace } from "./places"
-import { revealFor, scenarioClues, scenarioPeople, scenarioState } from "./scenario"
+import { revealFor, scenarioClues, scenarioPeople, scenarioState, shownPlayerNote } from "./scenario"
 import { asMood, clockAfterPass, formatClock, isPhase, minuteFromLabel, moodFor, phaseTitle, placeFor, shortSlot, slotLabel, type Bond, type GameState, type Message, type NotebookEntry, type Phase, type ReactionMark, type ReplyRef, type SavedItem, type SavedQuote, type Thread } from "./types"
 const STORAGE_KEY = "hope-handbook-v5"
 const TIMELINE_REV = 2
@@ -1324,6 +1324,7 @@ export function App() {
           unavailable: Array.isArray(result.unavailable) ? result.unavailable : current.unavailable,
           hiding: Array.isArray(result.hiding) ? result.hiding : current.hiding,
           ...(result.seenBody ? markedBody(current, current.chapter, result.seenBody, false) : {}),
+          threads: shellThreads(current.threads, result.newThreads || []),
           notebook: [
             ...(current.notebook || []),
             {
@@ -1340,6 +1341,13 @@ export function App() {
         }, result.scenario)
       })
       setActionDraft("")
+      const at = stamp(gameRef.current)
+      const minute = gameRef.current.minute
+      const lines = burstWire(at, result.messages || [], result.newThreads || [], minute)
+      if (lines.length) {
+        enqueue(lines)
+        watchIncoming(lines)
+      }
       if (result.advance) revealBody(result.advance)
     } catch (actionError) {
       setFailed({ kind: "action", text: clean })
@@ -1370,22 +1378,48 @@ export function App() {
     }))
   }
 
-  function addComment(postId: string) {
+  async function addComment(postId: string) {
     const text = (commentDrafts[postId] || "").trim()
-    if (!text) return
+    if (!text || busyRef.current) return
+    const post = game.posts.find((item) => item.id === postId)
+    if (!post) return
     const at = stamp(game)
     setGame((current) => ({
       ...current,
-      posts: current.posts.map((post) =>
-        post.id === postId
+      posts: current.posts.map((item) =>
+        item.id === postId
           ? {
-              ...post,
-              comments: [...(post.comments || []), { id: nid(), authorId: PLAYER_ID, text, atLabel: at }],
+              ...item,
+              comments: [...(item.comments || []), { id: nid(), authorId: PLAYER_ID, text, atLabel: at }],
             }
-          : post,
+          : item,
       ),
     }))
     setCommentDrafts((current) => ({ ...current, [postId]: "" }))
+    setBusy("send")
+    setError(null)
+    try {
+      const result = await commentOnPost(gameRef.current, post.authorId, post.body, text)
+      const replyAt = stamp(gameRef.current)
+      setGame((current) => ({
+        ...current,
+        posts: current.posts.map((item) =>
+          item.id === postId
+            ? {
+                ...item,
+                comments: [
+                  ...(item.comments || []),
+                  ...result.comments.map((comment) => ({ id: nid(), authorId: comment.authorId, text: comment.text, atLabel: replyAt })),
+                ],
+              }
+            : item,
+        ),
+      }))
+    } catch (commentError) {
+      setError(commentError instanceof Error ? commentError.message : "Nobody answered that comment.")
+    } finally {
+      setBusy(null)
+    }
   }
 
   function messagePerson(id: string) {
@@ -1599,7 +1633,7 @@ export function App() {
                             aria-label={`Comment on ${author?.name || "post"}`}
                             onChange={(event) => setCommentDrafts((current) => ({ ...current, [post.id]: event.target.value }))}
                           />
-                          <button type="submit" aria-label="Post comment" disabled={!(commentDrafts[post.id] || "").trim()}>
+                          <button type="submit" aria-label="Post comment" disabled={busy !== null || !(commentDrafts[post.id] || "").trim()}>
                             <Icon name="arrow-up" />
                           </button>
                         </form>
@@ -1607,10 +1641,21 @@ export function App() {
                     </article>
                   )
                 }
+                const ordered = [...pinned, ...rest]
+                let previousSlot = ""
                 return (
                   <>
-                    {pinned.map((post) => renderPost(post, true))}
-                    {rest.map((post) => renderPost(post, false))}
+                    {ordered.map((post) => {
+                      const slot = shortSlot(post.timeLabel)
+                      const showSlot = slot !== previousSlot
+                      previousSlot = slot
+                      return (
+                        <Fragment key={post.id}>
+                          {showSlot && <p className="marker">{slot}</p>}
+                          {renderPost(post, pinnedIds.has(post.id))}
+                        </Fragment>
+                      )
+                    })}
                   </>
                 )
               })()}
@@ -2150,7 +2195,7 @@ export function App() {
                 </div>
                 <div>
                   <dt>Private note</dt>
-                  <dd>{game.scenario?.playerNote || "Nothing written down yet."}</dd>
+                  <dd>{game.scenario ? shownPlayerNote(game.scenario) : "Nothing written down yet."}</dd>
                 </div>
               </dl>
             </article>

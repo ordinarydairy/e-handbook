@@ -192,7 +192,11 @@ export function outreach(game: GameState): Promise<OutreachResponse> {
   return postJson("/api/outreach", { state: compact(game) })
 }
 
-export type ActionResponse = { outcome: string; place: string; clueId?: string; mood?: string; finders?: string[]; advance?: PassResponse; scenario?: Scenario; unavailable?: string[]; hiding?: string[]; seenBody?: string; locations?: Record<string, string>; called?: Record<string, string> }
+export type ActionResponse = { outcome: string; place: string; clueId?: string; mood?: string; finders?: string[]; advance?: PassResponse; scenario?: Scenario; unavailable?: string[]; hiding?: string[]; seenBody?: string; locations?: Record<string, string>; called?: Record<string, string>; messages?: WireMessage[]; newThreads?: WireThread[] }
+
+export function commentOnPost(game: GameState, authorId: string, body: string, text: string): Promise<{ comments: { authorId: string; text: string }[] }> {
+  return postJson("/api/comment", { state: compact(game), authorId, body, text })
+}
 
 export function requestScenario(): Promise<import("./scenario").Scenario> {
   return postJson("/api/scenario", {})
