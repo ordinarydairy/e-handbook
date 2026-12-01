@@ -1,8 +1,13 @@
 export function invitedRoom(text: string, canon: (chunk: string) => string): string {
   const match = text.match(/\b(?:come|meet me|meet us|head|go|get|hurry)\b(?:\s+\w+){0,3}\s+(?:to|into|in|at)\s+(?:the\s+|a\s+|an\s+)?([a-z0-9][a-z0-9'’-]{2,}(?:\s+[a-z0-9'’-]{2,}){0,3})/i)
   if (!match) return ""
-  const chunk = match[1].replace(/\b(?:please|now|right now|asap|soon|thanks|thank you)\b.*$/i, "").trim()
+  const chunk = match[1].replace(/\b(?:please|now|right now|asap|soon|thanks|thank you|with me|with us)\b.*$/i, "").trim()
   return canon(chunk) || ""
+}
+
+export function inviteForPlayer(text: string, canon: (chunk: string) => string): string {
+  if (/\b(?:come here|come over|come to me|meet me here|where i am|my room|i'm in here|im in here)\b/i.test(text)) return "here"
+  return invitedRoom(text, canon)
 }
 
 export function agreed(lines: string[]): boolean {

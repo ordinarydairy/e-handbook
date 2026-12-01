@@ -4,7 +4,7 @@ import { assignLocations } from "./places"
 import { assignProfileIcons } from "./profileIcons"
 import { PEOPLE, roster } from "./people"
 import { chapterOneReveal, type TrialReveal } from "./reveal"
-import { isPhase, type Bio, Bond, GameState, Person, Phase, Post, PostKind } from "./types"
+import { isPhase, type Bio, type Bond, type GameState, type Person, type Phase, type Post, type PostKind, type Thread } from "./types"
 
 export const SCENARIO_ICONS = [
   "calculator",
@@ -120,6 +120,7 @@ export type Scenario = {
   wrongExecution: string
   confession: string[]
   trialLine: string
+  rules?: string[]
   bodyPlace: string
   ballot: { from: string; choice: string }[]
   beats: ScenarioBeat[]
@@ -504,6 +505,7 @@ export function buildScenario(value: unknown): Scenario {
     wrongExecution: text(root.wrongExecution, 320) || "Monokuma calls it a failed vote. The named student walks free. Everyone who voted is ended, and the handbook stops.",
     confession,
     trialLine: text(root.trialLine, 220) || "The bolts are in. Use the notes you already took. The vote stays shut.",
+    rules: readRules(root.rules),
     bodyPlace,
     ballot,
     beats,
@@ -711,6 +713,40 @@ export function scenarioClues(scenario: Scenario): Clue[] {
   return scenario.clues.map((clue) => ({ ...clue, test: clueTest(clue.keywords) }))
 }
 
+export const SCHOOL_RULES = [
+  "Upupupu! Welcome to Hope's Peak, lucky student. I'm Monokuma, your adorable headmaster.",
+  "The street doors are locked. This handbook is how you talk, post, and pass the time. If it isn't written down here, you haven't seen it.",
+  "You can walk the school anywhere a door still opens. Night is for the dorms. Wandering after hours earns a punishment from me.",
+  "Here's the big one. Kill a classmate and survive the class trial without getting caught, and you graduate. Get found out, and the punishment is yours.",
+  "No violence against your headmaster. I don't die, and I don't forget.",
+]
+
+export function readRules(value: unknown): string[] {
+  if (!Array.isArray(value)) return SCHOOL_RULES
+  const lines = value.flatMap((item) => (typeof item === "string" && item.trim().length > 20 ? [item.trim().slice(0, 320)] : [])).slice(0, 8)
+  return lines.length >= 3 ? lines : SCHOOL_RULES
+}
+
+export function systemThread(playerId: string, rules: string[], at = "Ch 1 · Day 1 · Morning", minute = 7 * 60 + 12): Thread {
+  return {
+    id: "system",
+    kind: "side",
+    title: "System",
+    memberIds: ["monokuma", playerId],
+    messages: rules.map((text, index) => ({ id: `system-${index + 1}`, speakerId: "monokuma", text, atLabel: at, minute })),
+  }
+}
+
+export function ensureSystem(game: GameState): GameState {
+  if (game.threads.some((thread) => thread.id === "system")) return game
+  const rules = game.scenario?.rules?.length ? game.scenario.rules : SCHOOL_RULES
+  const thread = systemThread(game.scenario?.playerId || "you", rules)
+  const mainAt = game.threads.findIndex((item) => item.id === "main")
+  const threads = [...game.threads]
+  threads.splice(mainAt + 1, 0, thread)
+  return { ...game, threads }
+}
+
 export function scenarioState(scenario: Scenario): GameState {
   const at = "Ch 1 · Day 1 · Morning"
   const people = scenarioPeople(scenario)
@@ -758,6 +794,7 @@ export function scenarioState(scenario: Scenario): GameState {
         memberIds: people.map((person) => person.id),
         messages: [],
       },
+      systemThread(scenario.playerId, scenario.rules?.length ? scenario.rules : SCHOOL_RULES, at, 7 * 60 + 12),
     ],
     activeThreadId: "main",
     saved: [],

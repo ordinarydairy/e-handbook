@@ -28,6 +28,7 @@ export type ChatResponse = {
   scenario?: Scenario
   locations?: Record<string, string>
   called?: Record<string, string>
+  place?: string
 }
 
 export type PassResponse = {
@@ -52,6 +53,8 @@ export type PassResponse = {
   locations?: Record<string, string>
   seenBody?: string
   bodyAnnouncement?: boolean
+  called?: Record<string, string>
+  system?: string
   unavailable?: string[]
   hiding?: string[]
 }

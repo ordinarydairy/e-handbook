@@ -6,7 +6,7 @@ import { Avatar, Icon } from "./Avatar"
 import { currentClues, installClues } from "./clues"
 import { bondFor, installCast, personById, PLAYER_ID, roster } from "./people"
 import { nextPlace } from "./places"
-import { revealFor, scenarioClues, scenarioPeople, scenarioState, shownPlayerNote } from "./scenario"
+import { ensureSystem, revealFor, scenarioClues, scenarioPeople, scenarioState, shownPlayerNote } from "./scenario"
 import { asMood, clockAfterPass, formatClock, isPhase, minuteFromLabel, moodFor, phaseTitle, placeFor, shortSlot, slotLabel, type Bond, type GameState, type Message, type NotebookEntry, type Phase, type ReactionMark, type ReplyRef, type SavedItem, type SavedQuote, type Thread } from "./types"
 const STORAGE_KEY = "hope-handbook-v5"
 const TIMELINE_REV = 2
@@ -291,7 +291,7 @@ function loadGame(): GameState {
         comments: (Array.isArray(post.comments) ? post.comments : []).filter((comment) => !CANNED_REPLIES.has(comment.text)),
       })),
     }
-    return ensureTrialChat({
+    return ensureSystem(ensureTrialChat({
       ...withFeed,
       threads: withFeed.threads.map((thread) => ({
         ...thread,
@@ -309,7 +309,7 @@ function loadGame(): GameState {
           }))
         }),
       })),
-    })
+    }))
   } catch {
     return waitingGame()
   }
@@ -441,8 +441,11 @@ function applyChat(game: GameState, result: ChatResponse): GameState {
   const foundClues = [...new Set([...(game.foundClues || []), ...heard.map((clue) => clue.id)])]
   const casebook = heard.reduce((book, clue) => (book.includes(clue.fact) ? book : `${book}\n${clue.fact}`.trim()), game.casebook)
   const done = game.phase === "investigation" && foundClues.length >= currentClues().length
-  return withScenario({
+    const moved = result.place || ""
+    const locations = result.locations ? { ...(game.locations || {}), ...result.locations } : game.locations
+    return withScenario({
     ...game,
+    place: moved || game.place,
     bonds: result.bonds?.length ? result.bonds : game.bonds,
     peers: result.peers || game.peers,
     threads: applyReactions(shellThreads(game.threads, result.newThreads), result.reactions),
@@ -451,7 +454,7 @@ function applyChat(game: GameState, result: ChatResponse): GameState {
     bodyFinders: result.finders?.length ? [...new Set([...(game.bodyFinders || []), ...result.finders])] : game.bodyFinders,
     unavailable: Array.isArray(result.unavailable) ? result.unavailable : game.unavailable,
     hiding: Array.isArray(result.hiding) ? result.hiding : game.hiding,
-    locations: result.locations ? { ...(game.locations || {}), ...result.locations } : game.locations,
+    locations: moved ? { ...(locations || {}), [PLAYER_ID]: moved } : locations,
     called: result.called ? { ...(game.called || {}), ...result.called } : game.called,
     actionForPass: done ? game.pass : game.actionForPass,
   }, result.scenario)
@@ -476,7 +479,7 @@ function applyPass(game: GameState, result: PassResponse): GameState {
     hiding: Array.isArray(result.hiding) ? result.hiding : game.hiding,
     ...markedBody(game, result.chapter, result.seenBody, result.bodyAnnouncement),
     locations: result.locations && Object.keys(result.locations).length ? { ...result.locations, [PLAYER_ID]: game.place } : game.locations,
-    called: result.locations && Object.keys(result.locations).length ? {} : game.called,
+    called: result.called ? result.called : result.locations && Object.keys(result.locations).length ? {} : game.called,
     notebook: result.seenBody
       ? [...(game.notebook || []), { id: nid(), kind: "event" as const, text: `I found a body in ${result.seenBody}.`, atLabel: stamp(game), minute: game.minute, chapter: game.chapter, day: game.day }]
       : game.notebook,
@@ -821,7 +824,12 @@ export function App() {
 
   const ordered = useMemo(() => {
     const pinTrial = game.phase === "trial"
-    const pin = (thread: Thread) => (pinTrial && thread.id === "trial-chat" && !thread.archived ? 1 : 0)
+    const pin = (item: Thread) => {
+      if (pinTrial && item.id === "trial-chat" && !item.archived) return 3
+      if (item.id === "main") return 2
+      if (item.id === "system") return 1
+      return 0
+    }
     return [...game.threads].sort(
       (a, b) => pin(b) - pin(a) || activityRank(b) - activityRank(a) || (b.touched || 0) - (a.touched || 0) || a.title.localeCompare(b.title),
     )
@@ -1174,6 +1182,9 @@ export function App() {
       const lines = [
         { threadId: "main", message: { id: nid(), speakerId: "marker", text: `${at} · ${formatClock(minute)}`, atLabel: at, minute } },
         ...burstWire(at, result.messages, result.newThreads, minute),
+        ...(result.system
+          ? [{ threadId: "system", message: { id: nid(), speakerId: "monokuma", text: result.system, atLabel: at, minute } }]
+          : []),
       ]
       enqueue(lines)
       watchIncoming(lines, startingTrial ? "trial-chat" : undefined)
@@ -1675,9 +1686,10 @@ export function App() {
                     {group.map((item) => {
                       const other = item.memberIds.map((id) => personById(id)).find((person) => person && person.id !== PLAYER_ID && person.id !== "monokuma")
                       const trialChat = item.id === "trial-chat"
-                      const pinned = game.phase === "trial" && trialChat && !item.archived
-                      const icon = item.kind === "side" ? "user-group" : item.kind === "main" ? "comments" : other?.icon || "user"
-                      const color = item.kind === "side" ? "#6d4a8a" : item.kind === "main" ? "#e2186a" : other?.color || "#e2186a"
+                      const systemChat = item.id === "system"
+                      const pinned = systemChat || item.id === "main" || (game.phase === "trial" && trialChat && !item.archived)
+                      const icon = systemChat ? "paw" : item.kind === "side" ? "user-group" : item.kind === "main" ? "comments" : other?.icon || "user"
+                      const color = systemChat ? "#e2186a" : item.kind === "side" ? "#6d4a8a" : item.kind === "main" ? "#e2186a" : other?.color || "#e2186a"
                       return (
                         <button
                           key={item.id}
@@ -1713,11 +1725,13 @@ export function App() {
                 <button type="button" className="back" onClick={() => setPane("list")} aria-label="Back to chats">
                   <Icon name="arrow-left" />
                 </button>
-                <Avatar icon={thread.kind === "side" ? "user-group" : thread.kind === "main" ? "comments" : otherIcon} color={thread.kind === "side" ? "#6d4a8a" : thread.kind === "main" ? "#5d7f9a" : otherColor} size="sm" />
+                <Avatar icon={thread.id === "system" ? "paw" : thread.kind === "side" ? "user-group" : thread.kind === "main" ? "comments" : otherIcon} color={thread.id === "system" ? "#e2186a" : thread.kind === "side" ? "#6d4a8a" : thread.kind === "main" ? "#5d7f9a" : otherColor} size="sm" />
                 <div>
                   <h2>{thread.title}</h2>
                   {thread.archived ? (
                     <p>Archived</p>
+                  ) : thread.id === "system" ? (
+                    <p>Monokuma</p>
                   ) : thread.kind === "side" ? (
                     <p>
                       <button
