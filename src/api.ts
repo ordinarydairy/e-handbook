@@ -105,7 +105,7 @@ function compact(game: GameState) {
       title: thread.title,
       memberIds: thread.memberIds,
       archived: thread.archived === true,
-      recent: thread.messages.slice(-12).map((message) => ({
+      recent: thread.messages.slice(-30).map((message) => ({
         id: message.id,
         speakerId: message.speakerId,
         text: message.savedFrom
