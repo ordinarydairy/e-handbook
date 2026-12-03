@@ -99,7 +99,7 @@ export function tooSimilar(left: string, right: string): boolean {
   return false
 }
 
-export function pickTalents(count = 16): string[] {
+export function pickTalents(count = 16, avoid: string[] = []): string[] {
   const pool = [...talentPool()]
   for (let index = pool.length - 1; index > 0; index--) {
     const swap = Math.floor(Math.random() * (index + 1))
@@ -109,7 +109,7 @@ export function pickTalents(count = 16): string[] {
   }
   const chosen: string[] = []
   for (const talent of pool) {
-    if (chosen.some((other) => tooSimilar(talent, other))) continue
+    if (avoid.some((other) => tooSimilar(talent, other)) || chosen.some((other) => tooSimilar(talent, other))) continue
     chosen.push(formatTalent(talent))
     if (chosen.length === count) return chosen
   }

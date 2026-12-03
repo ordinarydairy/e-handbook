@@ -1235,6 +1235,34 @@ body[data-theme="trial"] {
 .confession .who { margin: 2px 0 0; font-weight: 750; }
 .confession .line { margin: 0; padding: 8px 12px; border-radius: 16px; background: #2a1520; }
 .ceremony .pass { align-self: flex-start; margin-top: 8px; }
+.ceremony .texty { color: #e7b4c4; }
+.ceremony .cast-form {
+  width: min(100%, 40rem);
+  max-height: min(54vh, 520px);
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-right: 4px;
+}
+.ceremony .cast-form h3 { margin: 0; font-size: 13px; letter-spacing: 0.08em; text-transform: uppercase; color: #e7b4c4; }
+.ceremony .cast-row { display: grid; grid-template-columns: 1.15fr 1.15fr 7.2rem auto; gap: 8px; align-items: end; }
+.ceremony .cast-form label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: #e7b4c4; font-weight: 700; }
+.ceremony .cast-form input, .ceremony .cast-form select {
+  background: #2a1520;
+  color: #f6e8ee;
+  border: 1px solid #5c3144;
+  border-radius: 12px;
+  padding: 8px 10px;
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 15px;
+  font-weight: 500;
+}
+.ceremony .cast-form .remove { padding: 8px 10px; color: #e7b4c4; }
+@media (max-width: 700px) {
+  .ceremony .cast-row { grid-template-columns: 1fr; }
+}
 
 @media (prefers-reduced-motion: reduce) {
   * { scroll-behavior: auto !important; }

@@ -94,6 +94,14 @@ export function beatAfter(world: World, chapter: number, day: number, phase: Bea
   const beats = world.beats
   const index = beats.findIndex((beat) => beat.chapter === chapter && beat.day === day && beat.phase === phase)
   if (chapter === 1 && day === 1 && phase === "morning") return beats[0]
+  if (phase === "investigation") {
+    const trial = beats.find((beat) => beat.chapter === chapter && beat.phase === "trial") || beats.find((beat) => beat.phase === "trial")
+    if (trial) return { ...trial, chapter, day }
+  }
+  if (phase === "trial") {
+    const execution = beats.find((beat) => beat.chapter === chapter && beat.phase === "execution") || beats.find((beat) => beat.phase === "execution")
+    if (execution) return { ...execution, chapter, day }
+  }
   const murderIndex = beats.findIndex((beat) => beat.deaths.length > 0 && beat.phase !== "execution")
   const investigationIndex = beats.findIndex((beat) => beat.chapter === 1 && beat.phase === "investigation")
   const investigation = investigationIndex >= 0 ? beats[investigationIndex] : undefined

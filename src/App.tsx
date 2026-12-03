@@ -4,6 +4,8 @@ import { checkKey, commentOnPost, outreach, passTime, requestScenario, resolveAc
 import { AcademyMap } from "./AcademyMap"
 import { Avatar, Icon } from "./Avatar"
 import { currentClues, installClues } from "./clues"
+import { blankSeat, lockSeats, type CastBrief, type SeatDraft } from "./cast"
+import { evidenceFrom } from "./evidence"
 import { bondFor, installCast, personById, PLAYER_ID, roster } from "./people"
 import { nextPlace } from "./places"
 import { ensureSystem, revealFor, scenarioClues, scenarioPeople, scenarioState, shownPlayerNote } from "./scenario"
@@ -136,11 +138,70 @@ function timelineRows(game: GameState): TimelineRow[] {
       text: entry.outcome,
     })
   }
+  for (const item of game.saved || []) {
+    if ((item.kind !== "post" && item.kind !== "message" && item.kind !== "object") || !item.text?.trim()) continue
+    const label = shortSlot(item.atLabel || "")
+    rows.push({
+      id: `saved-${item.kind}-${item.id}`,
+      sort: (label ? slotRank(label) : slotRank(slotLabel(game.chapter, game.day, game.phase))) * 1000 + (item.kind === "object" ? 860 : 820),
+      atLabel: label || shortSlot(slotLabel(game.chapter, game.day, game.phase)),
+      clock: "",
+      kind: "saved",
+      title: item.title,
+      note: item.kind === "object" ? "Evidence" : item.kind === "post" ? "Saved post" : "Saved message",
+      text: item.text,
+    })
+  }
   return rows.sort((a, b) => b.sort - a.sort || b.atLabel.localeCompare(a.atLabel))
 }
 
 function nid(): string {
   return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`
+}
+
+function readSaved(value: unknown): GameState["saved"] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item) => {
+    if (!item || typeof item !== "object") return []
+    const row = item as SavedItem
+    if ((row.kind !== "post" && row.kind !== "message" && row.kind !== "object") || typeof row.text !== "string" || !row.text.trim()) return []
+    return [{
+      id: typeof row.id === "string" ? row.id : nid(),
+      kind: row.kind,
+      authorId: typeof row.authorId === "string" ? row.authorId : "",
+      title: typeof row.title === "string" && row.title.trim() ? row.title : "Saved",
+      text: row.text.replace(/\s+/g, " ").trim().slice(0, 280),
+      atLabel: typeof row.atLabel === "string" ? row.atLabel : "",
+    }]
+  })
+}
+
+function localEvidence(game: GameState, request: string, extra: string[] = []): { name: string; description: string } | null {
+  if (game.phase === "trial" || game.phase === "execution") return null
+  const sources = [
+    ...extra,
+    ...game.threads.flatMap((thread) => thread.messages.map((message) => message.text)),
+    ...(game.notebook || []).flatMap((entry) => [entry.text, entry.outcome || ""]),
+  ]
+  const held = (game.saved || []).flatMap((item) => (item.kind === "object" ? [item.title] : []))
+  return evidenceFrom(request, sources, held)
+}
+
+function keepEvidence(game: GameState, item?: { name: string; description: string } | null): GameState {
+  if (!item?.name || !item.description || item.description.trim().length < 12) return game
+  const saved = game.saved || []
+  if (saved.some((entry) => entry.kind === "object" && entry.title.toLowerCase() === item.name.toLowerCase())) return game
+  return {
+    ...game,
+    saved: [{
+      id: nid(),
+      kind: "object",
+      authorId: game.scenario?.playerId || PLAYER_ID,
+      title: item.name,
+      text: item.description.replace(/\s+/g, " ").trim().slice(0, 280),
+      atLabel: stamp(game),
+    }, ...saved],
+  }
 }
 
 function movedMinute(game: GameState, day: number, phase: Phase, pass: number) {
@@ -266,7 +327,7 @@ function loadGame(): GameState {
     installClues(scenarioClues(scenario))
     const withFeed: GameState = {
       ...parsed,
-      saved: Array.isArray(parsed.saved) ? parsed.saved : [],
+      saved: readSaved(parsed.saved),
       notebook: readNotebook(parsed),
       actionForPass: typeof parsed.actionForPass === "number" ? parsed.actionForPass : 0,
       foundClues: Array.isArray(parsed.foundClues) ? parsed.foundClues.filter((id) => typeof id === "string") : [],
@@ -644,6 +705,37 @@ function Confession({ lines, speakerId, onDone }: { lines: string[]; speakerId: 
   )
 }
 
+function SeatFields({ seat, onChange, onRemove }: { seat: SeatDraft; onChange: (next: SeatDraft) => void; onRemove?: () => void }) {
+  return (
+    <div className="cast-row">
+      <label>
+        Name
+        <input value={seat.name} autoComplete="off" placeholder="Given Family" onChange={(event) => onChange({ ...seat, name: event.target.value })} />
+      </label>
+      <label>
+        Ultimate
+        <input value={seat.talent} autoComplete="off" placeholder="Nurse" onChange={(event) => onChange({ ...seat, talent: event.target.value })} />
+      </label>
+      <label>
+        Pronouns
+        <select value={seat.pronouns} onChange={(event) => onChange({ ...seat, pronouns: event.target.value })}>
+          <option value="">Any</option>
+          <option value="she/her">she/her</option>
+          <option value="he/him">he/him</option>
+          <option value="they/them">they/them</option>
+        </select>
+      </label>
+      {onRemove ? (
+        <button type="button" className="texty remove" onClick={onRemove}>
+          Remove
+        </button>
+      ) : (
+        <span />
+      )}
+    </div>
+  )
+}
+
 export function App() {
   const [game, setGame] = useState<GameState>(() => loadGame())
   installCast(game.scenario ? scenarioPeople(game.scenario) : null, game.scenario?.playerId || "suzu")
@@ -661,6 +753,9 @@ export function App() {
   const [settingsNote, setSettingsNote] = useState<string | null>(null)
   const [savingSettings, setSavingSettings] = useState(false)
   const [resetOpen, setResetOpen] = useState(false)
+  const [customOpen, setCustomOpen] = useState(false)
+  const [hero, setHero] = useState<SeatDraft>(blankSeat)
+  const [classmates, setClassmates] = useState<SeatDraft[]>([blankSeat()])
   const [tab, setTab] = useState<Tab>("home")
   const [pane, setPane] = useState<"list" | "thread">("thread")
   const [fresh, setFresh] = useState<string[]>([])
@@ -935,18 +1030,31 @@ export function App() {
     beginScenario(gameRef.current.scenario)
   }
 
-  async function writeScenario() {
+  async function writeScenario(brief?: CastBrief) {
     if (busyRef.current) return
+    if (brief) {
+      const locked = lockSeats(brief)
+      if (locked.error) {
+        setError(locked.error)
+        return
+      }
+    }
     setBusy("scenario")
     setError(null)
     try {
-      beginScenario(await requestScenario())
+      beginScenario(await requestScenario(brief))
+      setCustomOpen(false)
     } catch (scenarioError) {
       setError(scenarioError instanceof Error ? scenarioError.message : "Gemini could not write a new class.")
-      setResetOpen(false)
+      if (!brief) setResetOpen(false)
     } finally {
       setBusy(null)
     }
+  }
+
+  function openCustom() {
+    setError(null)
+    setCustomOpen(true)
   }
 
   function toggleReaction(messageId: string, icon: string) {
@@ -1002,7 +1110,7 @@ export function App() {
   function revealBody(advance: PassResponse) {
     const at = slotLabel(advance.chapter, advance.day, advance.phase)
     const here = placeFor(advance.phase)
-    const minute = Math.min(gameRef.current.minute + 15, 23 * 60 + 50)
+    const minute = gameRef.current.minute
     setGame((current) => rememberTimeline({
       ...applyPass(current, advance),
       minute,
@@ -1045,7 +1153,9 @@ export function App() {
     const quotedName = quote ? personById(quote.speakerId)?.name || "someone" : ""
     const me = personById(PLAYER_ID)?.name.split(" ")[0] || "You"
     const outbound = saved
-      ? `${me} forwarded a saved ${saved.kind} by ${saved.title}. She did not write the saved words. Everyone who replies must acknowledge that she sent something she saved. Saved text: "${saved.text.replace(/\s+/g, " ").slice(0, 280)}".${clean ? ` Her note: ${clean}` : " She added no note."}`
+      ? saved.kind === "object"
+        ? `${me} holds up ${saved.title} as evidence. The only description of how it looks is: "${saved.text.replace(/\s+/g, " ").slice(0, 280)}".${clean ? ` ${me} adds: ${clean}` : " They add nothing else."} Replies may use only that description.`
+        : `${me} forwarded a saved ${saved.kind} by ${saved.title}. She did not write the saved words. Everyone who replies must acknowledge that she sent something she saved. Saved text: "${saved.text.replace(/\s+/g, " ").slice(0, 280)}".${clean ? ` Her note: ${clean}` : " She added no note."}`
       : quote
         ? `${me} is replying to ${quotedName}, who said "${quote.text.slice(0, 140)}". Her reply: ${clean}`
         : clean
@@ -1060,10 +1170,11 @@ export function App() {
     const job: FailedRequest = { kind: "send", threadId, outbound, at }
     try {
       const result = await sendChat(withMine, threadId, outbound)
-      setNotice(result.note || null)
+      const picked = result.evidence || localEvidence(withMine, clean)
+      setNotice(result.note || (picked ? `Kept ${picked.name}.` : null))
       const known = new Set(withMine.threads.map((item) => item.id))
       setFresh(result.newThreads.map((item) => item.id).filter((id) => !known.has(id)))
-      setGame((current) => applyChat(current, result))
+      setGame((current) => keepEvidence(applyChat(current, result), picked))
       enqueue(burstWire(at, result.messages, result.newThreads, game.minute))
       if (result.advance) revealBody(result.advance)
     } catch (sendError) {
@@ -1081,11 +1192,12 @@ export function App() {
     setNotice(null)
     try {
       const result = await sendChat(gameRef.current, job.threadId, job.outbound)
+      const picked = result.evidence || null
       setFailed(null)
-      setNotice(result.note || null)
+      setNotice(result.note || (picked ? `Kept ${picked.name}.` : null))
       const known = new Set(gameRef.current.threads.map((item) => item.id))
       setFresh(result.newThreads.map((item) => item.id).filter((id) => !known.has(id)))
-      setGame((current) => applyChat(current, result))
+      setGame((current) => keepEvidence(applyChat(current, result), picked))
       enqueue(burstWire(job.at, result.messages, result.newThreads, gameRef.current.minute))
       if (result.advance) revealBody(result.advance)
     } catch (sendError) {
@@ -1319,10 +1431,12 @@ export function App() {
       if (!outcome) throw new Error("The notebook didn't come back with an outcome.")
       const clue = currentClues().find((item) => item.id === result.clueId)
       const place = nextPlace(gameRef.current.place, result.place, clean, outcome)
+      const picked = result.evidence || localEvidence(gameRef.current, clean, [outcome])
+      if (picked) setNotice(`Kept ${picked.name}.`)
       setGame((current) => {
         const found = clue ? [...new Set([...(current.foundClues || []), clue.id])] : current.foundClues || []
         const casebook = clue && !current.casebook.includes(clue.fact) ? `${current.casebook}\n${clue.fact}`.trim() : current.casebook
-        return withScenario({
+        return keepEvidence(withScenario({
           ...current,
           place: place || current.place,
           locations: { ...(current.locations || {}), ...(result.locations || {}), [(current.scenario?.playerId || PLAYER_ID)]: place || current.place },
@@ -1349,7 +1463,7 @@ export function App() {
               day: current.day,
             },
           ],
-        }, result.scenario)
+        }, result.scenario), picked)
       })
       setActionDraft("")
       const at = stamp(gameRef.current)
@@ -1456,7 +1570,7 @@ export function App() {
 
   return (
     <div className="frame" data-theme={trialTheme ? "trial" : "handbook"} data-chat={!wide && tab === "chats" && pane === "thread" ? "open" : "closed"}>
-      {!game.scenario && (
+      {!game.scenario && !customOpen && (
         <div className="ceremony" role="dialog" aria-modal="true" aria-labelledby="fresh-title">
           <p className="kicker">Student Handbook</p>
           <h2 id="fresh-title">{busy === "scenario" ? "Writing a new class…" : "A new class"}</h2>
@@ -1482,9 +1596,14 @@ export function App() {
             </form>
           )}
           {keyInfo?.hasKey && (
-            <button type="button" className="pass" disabled={busy !== null} onClick={() => void writeScenario()}>
-              {busy === "scenario" ? "Writing a new class…" : "Write a class"}
-            </button>
+            <>
+              <button type="button" className="pass" disabled={busy !== null} onClick={() => void writeScenario()}>
+                {busy === "scenario" ? "Writing a new class…" : "Write a class"}
+              </button>
+              <button type="button" className="texty" disabled={busy !== null} onClick={openCustom}>
+                Custom class
+              </button>
+            </>
           )}
           {keyInfo === null && <p>Checking the key…</p>}
         </div>
@@ -1525,7 +1644,7 @@ export function App() {
 
       {game.phase === "trial" && !game.gameOver && (
         <p className="banner" role="status">
-          The trial room is locked. The class can use only the evidence gathered in the investigation.
+          The trial room is locked. The class can use only what the investigation gathered. Hold up a saved object from the bookmark when you want it seen.
         </p>
       )}
       {keyInfo?.hasKey === false && (
@@ -1968,7 +2087,7 @@ export function App() {
               <form className="composer" onSubmit={onSend}>
                 {savedOpen && (
                   <div className="saved-tray">
-                    {savedItems().length === 0 && <p>Nothing saved yet. Save a post or a message first.</p>}
+                    {savedItems().length === 0 && <p>Nothing saved yet. Save a post or a message, or pick up something you were shown.</p>}
                     {savedItems().map((item) => (
                       <button
                         key={`${item.kind}-${item.id}`}
@@ -1990,7 +2109,7 @@ export function App() {
                 {forwarding && (
                   <div className="replying saved-forward">
                     <div>
-                      <strong>Saved from {forwarding.title}</strong>
+                      <strong>{forwarding.kind === "object" ? `Evidence: ${forwarding.title}` : `Saved from ${forwarding.title}`}</strong>
                       <p>{forwarding.text}</p>
                     </div>
                     <button type="button" className="back" onClick={() => setForwarding(null)} aria-label="Cancel saved item">
@@ -2010,7 +2129,7 @@ export function App() {
                   </div>
                 )}
                 {thread.id === "trial-chat" && game.phase === "trial" && !game.gameOver && (
-                  <p className="trial-lock">Locked in. Use only what the investigation already gathered. A settled lead does not get another round.</p>
+                  <p className="trial-lock">Locked in. Hold up something you already saved. A settled lead does not get another round.</p>
                 )}
                 <div className="composer-row">
                   <button
@@ -2149,7 +2268,7 @@ export function App() {
                 <textarea
                   value={actionDraft}
                   rows={2}
-                  placeholder={investigating ? "I look around before I leave." : "I check the greenhouse before breakfast."}
+                  placeholder={investigating ? "I pick up the cracked cup." : "I check the greenhouse before breakfast."}
                   disabled={busy === "action"}
                   onChange={(event) => setActionDraft(event.target.value)}
                 />
@@ -2265,7 +2384,7 @@ export function App() {
         )}
       </div>
 
-      {resetOpen && (
+      {resetOpen && !customOpen && (
         <div className="ceremony" role="dialog" aria-modal="true" aria-labelledby="reset-title">
           <p className="kicker">Start again</p>
           <h2 id="reset-title">How should the next morning begin?</h2>
@@ -2277,10 +2396,55 @@ export function App() {
             <button type="button" className="pass" disabled={busy !== null} onClick={() => void writeScenario()}>
               {busy === "scenario" ? "Writing a new class…" : "New scenario"}
             </button>
+            <button type="button" className="texty" disabled={busy !== null} onClick={openCustom}>
+              Custom class
+            </button>
             <button type="button" className="texty" disabled={busy !== null} onClick={() => setResetOpen(false)}>
               Stay
             </button>
           </div>
+        </div>
+      )}
+      {customOpen && (
+        <div className="ceremony" role="dialog" aria-modal="true" aria-labelledby="custom-title">
+          <p className="kicker">Custom class</p>
+          <h2 id="custom-title">Who is in this class?</h2>
+          <p>Name the protagonist and anyone else you want seated. Leave a name, an ultimate, or the pronouns blank and that part is filled in. A blank ultimate comes from the talent list. The class still has 16 students.</p>
+          {error && <p>{error}</p>}
+          <form
+            className="cast-form"
+            onSubmit={(event) => {
+              event.preventDefault()
+              const brief: CastBrief = {
+                protagonist: hero,
+                classmates: classmates.filter((seat) => seat.name.trim() || seat.talent.trim() || seat.pronouns),
+              }
+              void writeScenario(brief)
+            }}
+          >
+            <h3>Protagonist</h3>
+            <SeatFields seat={hero} onChange={setHero} />
+            <h3>Classmates</h3>
+            {classmates.map((seat, index) => (
+              <SeatFields
+                key={index}
+                seat={seat}
+                onChange={(next) => setClassmates((rows) => rows.map((item, itemIndex) => (itemIndex === index ? next : item)))}
+                onRemove={classmates.length > 1 ? () => setClassmates((rows) => rows.filter((_, itemIndex) => itemIndex !== index)) : undefined}
+              />
+            ))}
+            <button type="button" className="texty" disabled={classmates.length >= 15 || busy !== null} onClick={() => setClassmates((rows) => [...rows, blankSeat()])}>
+              Add a classmate
+            </button>
+            <div className="settings-actions">
+              <button type="submit" className="pass" disabled={busy !== null}>
+                {busy === "scenario" ? "Writing a new class…" : "Write this class"}
+              </button>
+              <button type="button" className="texty" disabled={busy !== null} onClick={() => { setError(null); setCustomOpen(false) }}>
+                Back
+              </button>
+            </div>
+          </form>
         </div>
       )}
       {shortOpen && !game.gameOver && (
@@ -2316,7 +2480,7 @@ export function App() {
           </button>
         </div>
       )}
-      {game.gameOver && (
+      {game.gameOver && !customOpen && (
         <div className="ceremony verdict" role="dialog" aria-modal="true" aria-labelledby="gameover-title">
           <p className="kicker">Game over</p>
           <h2 id="gameover-title">The handbook closes</h2>
@@ -2324,6 +2488,9 @@ export function App() {
           {error && <p>{error}</p>}
           <button type="button" className="pass" disabled={busy !== null} onClick={() => void writeScenario()}>
             {busy === "scenario" ? "Writing a new class…" : "Start again"}
+          </button>
+          <button type="button" className="texty" disabled={busy !== null} onClick={openCustom}>
+            Custom class
           </button>
         </div>
       )}

@@ -82,7 +82,7 @@ export type SavedQuote = {
   authorId: string
   title: string
   text: string
-  kind: "post" | "message"
+  kind: "post" | "message" | "object"
 }
 
 export type PollVote = { from: string; choice: string }
@@ -142,7 +142,7 @@ export type TimelineNote = {
 
 export type SavedItem = {
   id: string
-  kind: "post" | "message"
+  kind: "post" | "message" | "object"
   authorId: string
   title: string
   text: string

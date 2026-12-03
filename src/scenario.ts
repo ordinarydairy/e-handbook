@@ -119,6 +119,7 @@ export type Scenario = {
   wrongHow: string
   wrongExecution: string
   confession: string[]
+  killerMotive?: string
   trialLine: string
   rules?: string[]
   bodyPlace: string
@@ -223,6 +224,7 @@ function readClues(value: unknown): ScenarioClue[] {
     const outcome = text(row.outcome, 420)
     const fact = text(row.fact, 220)
     if (!lead || !outcome || !fact) continue
+    if (/\b(?:notes?|files?|dossiers?|documents?|reports?|diar(?:y|ies)|letters?|logs?|printouts?)\b/i.test(`${lead} ${outcome} ${fact}`)) continue
     const given = Array.isArray(row.keywords) ? row.keywords.flatMap((word) => text(word, 48).toLowerCase().split(/[^a-z]+/)) : text(row.keywords, 160).toLowerCase().split(/[^a-z]+/)
     let keywords = [...new Set(given.filter((word) => word.length > 2))].slice(0, 8)
     if (keywords.length < 2) {
@@ -365,7 +367,9 @@ export function buildScenario(value: unknown): Scenario {
   const clues = readClues(root.clues)
   if (clues.length !== 3) throw new Error("The investigation needs three different leads.")
   const confession = readConfession(root.confession, text(root.how, 800))
-  if (confession.length < 4) throw new Error("The confession came back too short.")
+  if (confession.length < 6 || confession.join(" ").length < 320) throw new Error("The confession needs several sentences on how and why.")
+  const killerMotive = text(root.killerMotive, 500)
+  if (killerMotive.length < 40) throw new Error("The culprit needs a specific motive.")
   const namedMurder = text(root.murderAt, 16)
   const beatRows = (Array.isArray(root.beats) ? root.beats : []).flatMap((item) => {
     const row = record(item)
@@ -498,13 +502,14 @@ export function buildScenario(value: unknown): Scenario {
     intro,
     posts,
     clues,
-    continuity: `${text(root.continuity, 900)} The killing happens after the motive, during ${when}, and not before. The body is in ${bodyPlace}. It is not announced until three people have found it. Investigation and the trial then start at that hour. Hidden from the class until a correct punishment: the culprit is ${cast.find((student) => student.id === killerId)?.name}. The victim is ${cast.find((student) => student.id === victimId)?.name}. Red herrings are ${cast.find((student) => student.id === herringA)?.name} and ${cast.find((student) => student.id === herringB)?.name}. Do not reveal this early. Do not describe a graphic execution.`,
+    continuity: `${text(root.continuity, 900)} The killing happens after the motive, during ${when}, and not before. The body is in ${bodyPlace}. It is not announced until three people have found it. Investigation and the trial then start at that hour. Hidden from the class until the confession: the culprit is ${cast.find((student) => student.id === killerId)?.name}. The victim is ${cast.find((student) => student.id === victimId)?.name}. The culprit's motive, which other students do not know unless they witnessed the reason, is: ${killerMotive} Red herrings are ${cast.find((student) => student.id === herringA)?.name} and ${cast.find((student) => student.id === herringB)?.name}. Do not reveal the culprit or that motive early. Do not describe a graphic execution.`,
     how: text(root.how, 320),
     execution: text(root.execution, 320),
     wrongHow: text(root.wrongHow, 320) || "The class named the wrong person. The trial room does not open again.",
     wrongExecution: text(root.wrongExecution, 320) || "Monokuma calls it a failed vote. The named student walks free. Everyone who voted is ended, and the handbook stops.",
     confession,
-    trialLine: text(root.trialLine, 220) || "The bolts are in. Use the notes you already took. The vote stays shut.",
+    killerMotive,
+    trialLine: text(root.trialLine, 220) || "The bolts are in. Use what you already gathered. The vote stays shut.",
     rules: readRules(root.rules),
     bodyPlace,
     ballot,
@@ -689,8 +694,9 @@ export function retellScenario(
     wrongHow: text(root.wrongHow, 320) || current.wrongHow,
     wrongExecution: text(root.wrongExecution, 320) || current.wrongExecution,
     confession: confession.length >= 6 ? confession : current.confession,
+    killerMotive: text(root.killerMotive, 500) || current.killerMotive,
     trialLine: text(root.trialLine, 220) || current.trialLine,
-    continuity: `${text(root.continuity, 900) || current.continuity} The killing happens after the motive, during ${when}. The body is in ${place}. It is not announced until three people have found it. Facts the player already caused stay true. Hidden from the class until a correct punishment: the culprit is ${culprit}. The victim is ${victim}. Red herrings are ${current.students.find((student) => student.id === herringA)?.name} and ${current.students.find((student) => student.id === herringB)?.name}. Do not reveal this early.`,
+    continuity: `${text(root.continuity, 900) || current.continuity} The killing happens after the motive, during ${when}. The body is in ${place}. It is not announced until three people have found it. Facts the player already caused stay true. Hidden from the class until the confession: the culprit is ${culprit}. The victim is ${victim}. The culprit's motive is: ${text(root.killerMotive, 500) || current.killerMotive || "the pressure of the announced motive"}. Red herrings are ${current.students.find((student) => student.id === herringA)?.name} and ${current.students.find((student) => student.id === herringB)?.name}. Do not reveal the culprit or that motive early.`,
     ballot,
   }
 }
